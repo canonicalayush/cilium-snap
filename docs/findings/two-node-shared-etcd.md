@@ -12,14 +12,22 @@ Observed with cilium-snap 1.20.0 (Cilium commit 450c53145d) on two Ubuntu
 line references are against that commit. Repo references are against
 this checkout.
 
+Both agents ran standalone, with Kubernetes integration off
+(`Kubernetes: Disabled` in cilium-dbg status, `--enable-k8s=false`,
+identities in etcd). Nothing here uses the Cilium CRDs or a CiliumNode;
+the cluster has no cilium.io CRDs. Those steps belong to the apiserver
+attach in k8s-apiserver-attach.md and are not needed for the results
+below.
+
 Questions: how is the pod CIDR allocated and protected from overlap
 when two agents share one etcd, and does pod to pod traffic work across
 the two nodes?
 
-Short answer: the claim guard works as documented, the CIDR is chosen by
-hand, and cross-node traffic works only in VXLAN tunnel mode in this
-lab. Native routing was dropped on the path between the VMs, and the
-snap's wrapper has to be overridden to run tunnel mode.
+Short answer: the claim guard works as documented and the CIDR is chosen
+by hand. Cross-node traffic works in VXLAN tunnel mode with the first
+pod ranges, and in native mode once the pod ranges avoid an egress ACL
+on the lab bridge that rejects private addresses outside the bridge
+subnet. The tunnel mode needs a wrapper override.
 
 ## 1. Setup
 
@@ -125,16 +133,35 @@ guests. Control tests from node 2, all with `tcpdump` on node 1:
 | 10.21.99.1 | a foreign IP routed via node 1 | No |
 | node 1 host | a pod IP on node 2 | Not seen at node 2 |
 
-Source address spoofing is therefore not blocked. Frames whose
-destination IP is not the peer's own address are not delivered, in
-either direction.
+Source address spoofing is therefore not blocked. Some destinations are
+not delivered, in either direction. Section 3.1 shows which.
 
-INFERENCE: this fits a stateful filter on the LXD host that allows
-replies to flows to a VM's own address and drops new flows to foreign
-destinations. The reply that came back to 10.21.99.1 in the first row
-supports that. The host rules could not be read with this lab's LXD
-permissions, so the cause is not confirmed. The managed LXD bridge
-has no network ACLs and an empty config.
+### 3.1 The cause: an egress ACL on the bridge
+
+The lab bridge was set up with an egress ACL that allows its own subnet
+(10.90.90.0/24) and the internet and rejects every other private range:
+the rest of 10.0.0.0/8, 172.16.0.0/12 and 192.168.0.0/16. The pod ranges
+10.20.0.0/16 and 10.21.0.0/16 are in that rejected set. Replies to flows
+that were already allowed pass, which is why the reply came back to
+10.21.99.1 in the first row of the table above. The live ACL could not
+be read with this lab's LXD permissions (`network acl show` returns Not
+Found and the bridge config shows empty), so the rule contents come
+from how the bridge was set up. The delivery test confirms their effect.
+
+From node 2, single destination IPs were routed via node 1 and the ICMP
+packets arriving on node 1 were counted:
+
+| Destination | Arrived at node 1 |
+|---|---|
+| 203.0.113.9 (public) | Yes |
+| 100.64.7.7 (shared address space) | Yes |
+| 10.90.90.200 (bridge subnet, not node 1's IP) | Yes |
+| 172.31.99.9 | No |
+| 192.168.77.7 | No |
+| 10.20.99.9 (pod range) | No |
+
+The earlier reading, that only the peer's own IP is delivered, was
+wrong: 10.90.90.200 arrived.
 
 ## 4. Tunnel mode works
 
@@ -185,7 +212,47 @@ and 10.90.90.79, with the original pod IPs inside. The VXLAN network
 identifier carried the source security identity (17372 for pa, 29141 for
 pb), which is the identity allocated through the shared etcd.
 
-## 6. Gaps
+## 6. Native routing with ranges the ACL allows
+
+Tunnel mode was undone and the pod ranges moved into 100.64.0.0/10,
+which the ACL does not reject, so nothing changed on the host. Node 1
+got 100.64.0.0/16, node 2 got 100.65.0.0/16:
+
+    sudo snap unset cilium-snap extra-args
+    sudo snap set cilium-snap routing-mode=native enable-auto-direct-node-routes=true \
+                              ipv4-range=<100.64.0.0/16 or 100.65.0.0/16> \
+                              native-routing-cidr=100.64.0.0/15
+
+Both agents restarted healthy with `Routing: Network: Native`. The
+claims in etcd were replaced under the same node names, without an
+overlap refusal: cilium-k8s-lab = 100.64.0.0/16, cilium-k8s-lab2 =
+100.65.0.0/16. Each node had a direct route to the other's range, for
+example `100.65.0.0/16 via 10.90.90.79 dev enp5s0` on node 1.
+
+Endpoints with addresses in the old ranges were not restored, so the
+old pods were deleted and recreated. Every new endpoint needed its
+label again.
+
+Pods pa (node 1, 100.64.16.144) and pb (node 2, 100.65.173.41):
+
+| Test | Result |
+|---|---|
+| pa to pb ping | 0% loss, about 0.55 ms |
+| pb to pa ping | 0% loss, about 0.48 ms |
+| pa to pb TCP, wget of an httpd on 8080 | returned the page |
+| node 1 host to pb | 0% loss |
+| pb to internet | 0% loss |
+
+A capture on node 2 enp5s0 showed 100.64.16.144 to 100.65.173.41 as
+plain ICMP, with no UDP 8472 wrapper. This used 169.254.1.1 as the
+router address on both nodes, so the shared address caused no problem
+under native routing.
+
+The recreated metrics-server pod landed on node 2 with 100.65.142.215.
+After its endpoint was labelled it became ready and `kubectl top nodes`
+returned metrics.
+
+## 7. Gaps
 
 - The snap cannot run tunnel mode out of the box, because of the
   always-on `--local-router-ipv4`. INFERENCE: making that flag
@@ -193,7 +260,8 @@ pb), which is the identity allocated through the shared etcd.
 - Pod CIDR choice and the matching native-routing-cidr are manual. With
   several nodes the cidr must cover every node's range or cross-node
   traffic is masqueraded.
-- Whether native routing works on another network is untested. The
-  failure here is attributed to the lab bridge, which is INFERENCE.
+- Whether native routing works with the original 10.20 and 10.21 ranges
+  depends on the bridge ACL. They work only if the ACL stops rejecting
+  them, or on a network without such a filter.
 - Every pod still needs a label for connectivity, see
   standalone-init-identity.md.

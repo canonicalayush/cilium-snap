@@ -20,6 +20,12 @@ it then needs two things that nothing in the snap supplies, the Cilium
 CRDs and a per-node pod CIDR. A related problem, pods stuck in
 reserved:init, is covered in standalone-init-identity.md.
 
+Scope: the CRD and pod CIDR steps below apply only when the agent is
+attached to the apiserver. In standalone mode, the snap's default, the
+agent registers no CRDs and needs no CiliumNode. The two node lab ran
+standalone, with no cilium.io CRDs in the cluster, and its pod to pod
+results in two-node-shared-etcd.md did not use these steps.
+
 ## 1. Test layout
 
 | Item | Value |

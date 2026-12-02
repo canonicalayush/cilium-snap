@@ -16,7 +16,9 @@ done how.
 ## 1. Goal
 
 1. Install k8s-snap with its own network feature disabled.
-2. Attach cilium-snap to that cluster by way of its kube-apiserver.
+2. Attach cilium-snap to that cluster by way of its kube-apiserver. This
+   was tried on the first machine only. The two node lab then ran in
+   standalone mode, with Kubernetes integration off.
 3. Bring up a second node on the same cilium etcd and see how pod CIDRs
    are allocated so they do not clash.
 4. Test pod to pod traffic across the two nodes.
@@ -92,6 +94,14 @@ After both, cilium-dbg reported Kubernetes: Ok 1.35, pods got agent
 addresses and non-reserved identities, and two pods on one node could
 ping each other. This part was not repeated on the two node lab.
 
+Both steps exist only because of the apiserver attach. In standalone
+mode, which is how the two node lab ran, the wrapper's
+`--enable-k8s=false` is in effect, identities live in etcd, and the
+agent registers no CRDs and needs no CiliumNode. Pod to pod traffic in
+sections 5 to 7 did not use either step. The lab cluster has no
+`cilium.io` CRDs at all, and `cilium-dbg status` reports
+`Kubernetes: Disabled` on both nodes.
+
 ## 4. Pods with no connectivity: reserved:init
 
 This is the longest failure, and it had a wrong turn.
@@ -143,7 +153,8 @@ node 1 already held. The agent refused to start:
 The guard works, but the visible symptom is a crash loop. There is no
 allocator: we gave node 2 10.21.0.0/16 by hand. Both claims then sat
 under cilium-snap/ipam/claims/ in etcd, and pods landed in their own
-node's range (10.20.144.153 on node 1, 10.21.20.179 on node 2).
+node's range (10.20.144.153 on node 1, 10.21.20.179 on node 2). Section
+6.4 later moves both nodes to other ranges.
 
 ## 6. Cross-node traffic
 
@@ -163,10 +174,9 @@ nothing arriving at the receiver. Control tests from node 2:
 | node 2's own IP | foreign IP routed via node 1 | no |
 | made up pod range address | foreign IP routed via node 1 | no |
 
-So spoofed sources are fine, but frames to a destination IP that is not
-the peer's own are not delivered. We could not read the LXD host rules,
-so the cause is not confirmed. Our guess is a stateful filter on the
-host. Native routing is untested on any other network.
+Spoofed sources were fine, but some destinations were not delivered. At
+this point we wrongly summarised it as "anything that is not the peer's
+own IP". Section 6.4 corrects that.
 
 ### 6.2 Hybrid mode: does not exist
 
@@ -189,6 +199,43 @@ With VXLAN on both nodes everything passed. A capture on node 2 showed
 UDP 8472 between the node IPs, with the pod traffic inside, and the
 VXLAN identifiers matched the identities in the shared etcd.
 
+### 6.4 The cause: an egress ACL on the lab bridge
+
+The lab bridge carries an egress ACL that allows its own subnet
+(10.90.90.0/24) and the internet and rejects every other private range
+(rest of 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16). Our pod ranges,
+10.20.0.0/16 and 10.21.0.0/16, are private addresses outside that
+subnet, so frames addressed to a pod IP were rejected. Replies to flows
+already allowed passed, which explains the first row of the table
+above. We could not read the live ACL with this lab's LXD permissions,
+so this rests on how the bridge was set up plus the test below.
+
+From node 2 we routed single destination IPs via node 1 and counted
+the ICMP packets arriving on node 1:
+
+| Destination | Arrived |
+|---|---|
+| 203.0.113.9 (public) | yes |
+| 100.64.7.7 (shared address space) | yes |
+| 10.90.90.200 (bridge subnet, not node 1's IP) | yes |
+| 172.31.99.9 | no |
+| 192.168.77.7 | no |
+| 10.20.99.9 (pod range) | no |
+
+So we moved the pod ranges to ones the ACL does not reject, with no
+change on the host. Node 1 got 100.64.0.0/16, node 2 got 100.65.0.0/16,
+and both use native-routing-cidr 100.64.0.0/15:
+
+    sudo snap unset cilium-snap extra-args
+    sudo snap set cilium-snap routing-mode=native enable-auto-direct-node-routes=true \
+                              ipv4-range=<100.64.0.0/16 or 100.65.0.0/16> \
+                              native-routing-cidr=100.64.0.0/15
+
+The old pods had addresses outside the new ranges, so we deleted them
+and created new ones. Pod to pod traffic then worked with native
+routing. A capture on node 2 showed the pod addresses directly on the
+wire (100.64.16.144 to 100.65.173.41) with no UDP 8472 wrapper.
+
 ## 7. Results
 
 | Test | Result |
@@ -199,6 +246,13 @@ VXLAN identifiers matched the identities in the shared etcd.
 | Node 1 host to the node 2 pod | 0% loss |
 | Node 2 pod to the internet | 0% loss, masqueraded |
 | Overlapping pod ranges | refused |
+| Native routing, ranges 100.64.0.0/16 and 100.65.0.0/16: ping both ways | 0% loss, about 0.5 ms |
+| Native routing: TCP from node 1 pod to httpd in the node 2 pod | page returned |
+| Native routing: node 1 host to the node 2 pod | 0% loss |
+| Native routing: node 2 pod to the internet | 0% loss |
+
+The first rows used VXLAN tunnel mode with the original ranges. The
+native rows are the later run from section 6.4.
 
 ## 8. What was manual and what was scripted
 
@@ -208,11 +262,15 @@ VXLAN identifiers matched the identities in the shared etcd.
 | k8s bootstrap | none | config on stdin, by hand |
 | CNI install, two node lab | `cilium-snap.install-cni` | not used, unsquashfs, copy and heredoc by hand |
 | cilium etcd config | `cilium-snap.setup-etcd` | ran the helper, including `--force` once |
-| CRD registration | none | `kubectl apply` by hand |
-| Pod CIDR on CiliumNode | none | `kubectl patch` by hand |
+| CRD registration | none | `kubectl apply` by hand, first machine, apiserver mode only |
+| Pod CIDR on CiliumNode | none | `kubectl patch` by hand, first machine, apiserver mode only |
 | Endpoint labelling | `endpoint_resolve_identity` in tests/smoke/lib/snap.sh | by hand with cilium-dbg |
 | Pod and traffic tests | smoke connectivity cases | by hand with kubectl and tcpdump |
 | Smoke suite | tests/smoke/run.sh | not run |
+
+The CRD and CiliumNode rows apply only to the first machine, where the
+agent was attached to the apiserver. The two node lab ran standalone and
+did neither.
 
 ## 9. Mistakes along the way
 
@@ -225,11 +283,13 @@ VXLAN identifiers matched the identities in the shared etcd.
 
 ## 10. Not settled
 
-- The exact reason native routing frames are lost between the VMs.
+- The live ACL rules. We could not read them, so the cause in section
+  6.4 is inferred from the bridge setup and the delivery test.
 - Whether the apiserver attach works on the two node lab. It was only
   run on the first machine.
-- Whether 169.254.1.1 as the router address on both nodes matters under
-  native routing. Under tunnel mode the question no longer applies.
+- Whether 169.254.1.1 as the router address on both nodes matters. With
+  native routing both nodes used it and traffic worked, so no harm was
+  seen. Under tunnel mode the question does not apply.
 
 ## 11. Where the detail is
 
