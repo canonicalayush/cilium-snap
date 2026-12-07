@@ -22,6 +22,9 @@ integration utilities Cilium needs at runtime.
   with cilium-dbg and Hubble, independent of this repo's packaging.
 - [Findings](docs/findings.md): agent-summarised investigation
   write-ups.
+- [Experiments](docs/experiments/pod-to-pod-network.md): a report on
+  running two nodes with k8s-snap and tracing pod to pod traffic,
+  including what failed. Done by hand, not with the helper scripts.
 
 Every directory also has its own AGENTS.md with directory-local context
 for coding agents, starting at the root [AGENTS.md](AGENTS.md).

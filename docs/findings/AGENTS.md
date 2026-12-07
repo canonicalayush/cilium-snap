@@ -41,3 +41,10 @@ Match crd-replacement.md. Every finding file must follow this style:
   mechanism for.
 - etcd-role.md: key-by-key breakdown of what etcd's kvstore mode
   actually carries for cilium-agent versus what it does not.
+- k8s-apiserver-attach.md: running cilium-snap beside a k8s-snap
+  cluster with its network feature disabled, the etcd conflict, and
+  the CRD and pod CIDR prerequisites of an apiserver attach.
+- standalone-init-identity.md: why standalone pods stay in
+  reserved:init and are default denied, with the manual labelling fix.
+- two-node-shared-etcd.md: two agents on one etcd, IPAM claims,
+  cross-node routing results and the tunnel mode workaround.

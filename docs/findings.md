@@ -23,3 +23,16 @@ findings into this file.
   node records, pod IP-to-identity mappings) versus what it does not
   (policy, local endpoint state, service/load-balancer state), with the
   failure modes when etcd is absent or late.
+- [Attaching cilium-snap to a k8s-snap kube-apiserver](findings/k8s-apiserver-attach.md).
+  Bootstrapping k8s-snap with the network feature off, installing the
+  CNI by hand, the etcd port and TLS conflict with k8s-snap's own etcd,
+  and what the agent needs after an `extra-args` override: the Cilium
+  CRDs and a per-node pod CIDR, neither of which the snap supplies.
+- [Pods stay in reserved:init under the standalone agent](findings/standalone-init-identity.md).
+  Why every kubelet-managed pod gets an IP but no connectivity (default
+  deny for the init identity), why allow-localhost does not help, and
+  the manual labelling that fixes it per endpoint.
+- [Two cilium-snap nodes sharing one etcd](findings/two-node-shared-etcd.md).
+  How the IPAM claim guard behaves, the etcd claim and node records,
+  native routing dropped between the lab VMs, and the VXLAN tunnel
+  setup that worked, including the two wrapper limits it exposed.

@@ -24,3 +24,5 @@ and the findings index with its per-investigation write-ups in findings/.
   in findings/. Add new findings there and list them here, don't inline
   them.
 - findings/: individual findings documents referenced from findings.md.
+- experiments/: human-style reports of hands-on experiments, including
+  failed attempts, with links to the matching findings.
