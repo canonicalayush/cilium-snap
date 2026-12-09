@@ -26,6 +26,7 @@ type Config struct {
 	IPv4Range         string
 	NativeRoutingCIDR string
 	ClusterName       string
+	ClusterID         uint32
 	K8sKubeconfig     string
 	EtcdEndpoint      string
 	NodeName          string
@@ -68,6 +69,11 @@ func fromLookup(env func(string) string, hostname func() (string, error)) (Confi
 	if c.NodeCIDRMask, err = strconv.Atoi(str("NODE_CIDR_MASK", "24")); err != nil {
 		return Config{}, fmt.Errorf("invalid NODE_CIDR_MASK: %w", err)
 	}
+	clusterID, err := strconv.ParseUint(str("CLUSTER_ID", "0"), 10, 32)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid CLUSTER_ID: %w", err)
+	}
+	c.ClusterID = uint32(clusterID)
 	if c.GCInterval, err = time.ParseDuration(str("GC_INTERVAL", "15m")); err != nil {
 		return Config{}, fmt.Errorf("invalid GC_INTERVAL: %w", err)
 	}

@@ -143,7 +143,7 @@ func TestIdentityCandidates(t *testing.T) {
 	// Unused 65001 at the top of the range.
 	mustPut(t, s, masters+"65001", "k8s:app=gone;")
 
-	got, err := IdentityCandidates(ctx, s)
+	got, err := IdentityCandidates(ctx, s, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,6 +155,13 @@ func TestIdentityCandidates(t *testing.T) {
 	if got[masters+"65001"] != strconv.FormatInt(rev, 10) {
 		t.Errorf("token = %q, want mod revision %d", got[masters+"65001"], rev)
 	}
+
+	// Nonzero cluster-id uses [clusterID<<16, (clusterID<<16)|65535].
+	mustPut(t, s, masters+"131073", "k8s:app=c2;")
+	gotC2, err := IdentityCandidates(ctx, s, 2)
+	if err != nil || !slices.Equal(slices.Sorted(maps.Keys(gotC2)), []string{masters + "131073"}) {
+		t.Fatalf("cluster 2 candidates = %v, err %v", gotC2, err)
+	}
 }
 
 func TestIdentityGCTwoRoundsAndGuard(t *testing.T) {
@@ -162,7 +169,7 @@ func TestIdentityGCTwoRoundsAndGuard(t *testing.T) {
 	mustPut(t, s, masters+"65001", "k8s:app=gone;")
 	mustPut(t, s, masters+"65002", "k8s:app=used;")
 	mustPut(t, s, slaves+"k8s:app=used;/10.0.0.1", "65002")
-	kinds := []Kind{IdentityKind(s)}
+	kinds := []Kind{IdentityKind(s, 0)}
 
 	if err := Once(ctx, discard, s, 0, kinds); err != nil {
 		t.Fatal(err)

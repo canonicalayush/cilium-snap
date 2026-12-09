@@ -15,15 +15,24 @@ const (
 	slavePrefix  = identityBase + "/value/"
 	nodesPrefix  = "cilium/state/nodes/v1/"
 
-	// Identities cilium-agent allocates cluster-wide.
+	// Default cluster-0 identity range; nonzero cluster IDs shift by clusterID<<16.
 	minIdentity = 256
 	maxIdentity = 65535
 )
 
+func identityRange(clusterID uint32) (uint64, uint64) {
+	base := uint64(clusterID) << 16
+	min := base
+	if min < minIdentity {
+		min = minIdentity
+	}
+	return min, base | maxIdentity
+}
+
 // IdentityCandidates returns the identity masters without any slave key as
 // key -> modification revision. A master identity/id/<n> holds the label
 // string L; every node using it holds identity/value/L/<node-ip> = <n>.
-func IdentityCandidates(ctx context.Context, s store.Store) (map[string]string, error) {
+func IdentityCandidates(ctx context.Context, s store.Store, clusterID uint32) (map[string]string, error) {
 	slaves, err := s.List(ctx, slavePrefix)
 	if err != nil {
 		return nil, err
@@ -42,11 +51,12 @@ func IdentityCandidates(ctx context.Context, s store.Store) (map[string]string, 
 	if err != nil {
 		return nil, err
 	}
+	minID, maxID := identityRange(clusterID)
 	candidates := map[string]string{}
 	for _, kv := range masters {
 		idStr := strings.TrimPrefix(kv.Key, masterPrefix)
 		id, err := strconv.ParseUint(idStr, 10, 32)
-		if err != nil || id < minIdentity || id > maxIdentity || inUse[[2]string{kv.Value, idStr}] {
+		if err != nil || id < minID || id > maxID || inUse[[2]string{kv.Value, idStr}] {
 			continue
 		}
 		candidates[kv.Key] = strconv.FormatInt(kv.ModRev, 10)
@@ -69,10 +79,10 @@ func deleteIfRev(s store.Store) func(ctx context.Context, key, token string) (bo
 // IdentityKind is the kvstore identity master GC. Masters are deleted without
 // the allocator lock; cilium-agent re-creates a master that is deleted while
 // in use.
-func IdentityKind(s store.Store) Kind {
+func IdentityKind(s store.Store, clusterID uint32) Kind {
 	return Kind{
 		Name:       "identity",
-		Candidates: func(ctx context.Context) (map[string]string, error) { return IdentityCandidates(ctx, s) },
+		Candidates: func(ctx context.Context) (map[string]string, error) { return IdentityCandidates(ctx, s, clusterID) },
 		Delete:     deleteIfRev(s),
 	}
 }

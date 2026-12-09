@@ -78,7 +78,7 @@ func (a *app) gcCmd() *cobra.Command {
 func (a *app) gcKinds(ctx context.Context, s store.Store) func() ([]gc.Kind, error) {
 	return func() ([]gc.Kind, error) {
 		if a.cfg.Mode != config.ModeKubernetes {
-			return []gc.Kind{gc.IdentityKind(s), gc.ClaimKind(s, a.cfg.NodeName, nil)}, nil
+			return []gc.Kind{gc.IdentityKind(s, a.cfg.ClusterID), gc.ClaimKind(s, a.cfg.NodeName, nil)}, nil
 		}
 		restCfg, err := kube.Load(a.cfg.K8sKubeconfig)
 		if err != nil {
