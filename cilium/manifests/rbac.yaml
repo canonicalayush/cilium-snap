@@ -8,7 +8,7 @@ metadata:
   name: cilium-snap
 rules:
   - apiGroups: [""]
-    resources: [pods, namespaces, services, nodes, secrets]
+    resources: [pods, namespaces, services, nodes]
     verbs: [get, list, watch]
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
