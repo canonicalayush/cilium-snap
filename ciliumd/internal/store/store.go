@@ -1,0 +1,30 @@
+// Package store is the key-value interface ciliumd uses for cluster-wide state.
+package store
+
+import (
+	"context"
+	"time"
+)
+
+// KV is a key with its value and the etcd revision of its last modification.
+type KV struct {
+	Key, Value string
+	ModRev     int64
+}
+
+// Store is a key-value store with revision-guarded deletes and mutexes.
+type Store interface {
+	// Get returns the value and modification revision of key.
+	Get(ctx context.Context, key string) (value string, modRev int64, found bool, err error)
+	Put(ctx context.Context, key, value string) error
+	Delete(ctx context.Context, key string) error
+	// DeleteIfRev deletes key only if its modification revision is rev.
+	DeleteIfRev(ctx context.Context, key string, rev int64) (deleted bool, err error)
+	// List returns all keys with the given prefix, sorted by key.
+	List(ctx context.Context, prefix string) ([]KV, error)
+	// Lock blocks until the named mutex is held. The mutex is released by
+	// unlock or when ttl elapses without the process being alive.
+	Lock(ctx context.Context, name string, ttl time.Duration) (unlock func(), err error)
+	// TryLock acquires the named mutex without blocking; ok is false if it is held.
+	TryLock(ctx context.Context, name string, ttl time.Duration) (unlock func(), ok bool, err error)
+}

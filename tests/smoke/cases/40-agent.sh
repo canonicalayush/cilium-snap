@@ -16,65 +16,47 @@ test_running_without_kubernetes() {
 }
 
 test_ipam_cluster_pool_active() {
-  local ipam_status configured_range
+  local ipam_status node_range
   ipam_status="$(cilium_status_field '.ipam.status')"
-  configured_range="$(snap_config IPV4_RANGE)"
+  node_range="$(node_cidr)"
 
-  assert_contains "$ipam_status" "$configured_range" \
-    "IPAM allocates from the configured range ($configured_range)"
+  assert_contains "$ipam_status" "$node_range" \
+    "IPAM allocates from the node's claimed block ($node_range)"
   assert_matches "$ipam_status" "IPv4: [0-9]+/[0-9]+ allocated" \
     "IPAM reports IPv4 allocation counters"
 }
 
-# --- cilium-ipam-reserve ------------------------------------------------
-# cluster-pool's per-node CIDR is a hand-set flag with no operator to
-# allocate it (see bin/cilium-ipam-reserve); these confirm the running
-# agent claimed its own range in etcd, and that a second node claiming an
-# overlapping range is refused rather than silently starting.
-
-ipam_reserve_bin() {
-  printf '/snap/%s/current/bin/cilium-ipam-reserve' "$SNAP_NAME"
-}
-
-# etcd_host_port -- echoes "<host> <port>" parsed from the configured
-# etcd-listen-url, same form cilium-agent-wrapper parses.
-etcd_host_port() {
-  local url
-  url="$(snap_config ETCD_LISTEN_URL)"
-  [[ "$url" =~ ^https?://(\[[^]]+\]|[^:/]+):([0-9]+)/?$ ]] \
-    || fail "ETCD_LISTEN_URL in config.env is not host:port form: $url"
-  printf '%s %s\n' "${BASH_REMATCH[1]//[\[\]]/}" "${BASH_REMATCH[2]}"
-}
+# --- ciliumd ipam ---------------------------------------------------------
+# cluster-pool's per-node CIDR has no operator to allocate it; ciliumd carves
+# it from the pool in etcd. These confirm the running agent holds its own
+# claim, that overlapping claims are refused, and that carving is stable.
 
 test_ipam_range_claimed_in_etcd() {
-  local node_name configured_range claimed
-  node_name="$(snap_config NODE_NAME)"
-  [ -n "$node_name" ] || node_name="$(hostname)"
-  configured_range="$(snap_config IPV4_RANGE)"
+  local node_name claimed
+  node_name="$("$CILIUMCTL" node-name)"
 
   claimed="$("$ETCDCTL" get "cilium-snap/ipam/claims/${node_name}" --print-value-only 2>&1)" \
     || fail "failed to read this node's IPAM claim from etcd: $claimed"
-  assert_eq "$configured_range" "$claimed" \
-    "this node's configured ipv4-range is claimed in etcd under its own name"
+  assert_eq "$(node_cidr)" "$claimed" \
+    "this node's claim is stored in etcd under its own name"
+  ip_in_cidr "${claimed%%/*}" "$(cluster_pod_cidr)" \
+    || fail "claim $claimed is outside the pod pool $(cluster_pod_cidr)"
+  log "ok: claim lies inside the pod pool"
 }
 
 test_ipam_collision_rejected() {
-  # Simulates a second node racing to claim a range that overlaps the
-  # already-running agent's. Must be refused, not silently accepted.
-  # set -eu is active per-case (lib/harness.sh run_case), so the expected
-  # non-zero exit below has to be caught by a conditional, not $?.
-  # other_node deliberately not `local`: the EXIT trap below defers
-  # expansion to fire time (after this function returns), and a local
-  # var is out of scope by then -- it has to survive in the enclosing
-  # run_case subshell, same as SMOKE_NETCONF in 70-connectivity.sh.
-  local host port overlapping out
-  read -r host port < <(etcd_host_port)
-  overlapping="$(snap_config IPV4_RANGE)"
+  # A second node claiming a range that overlaps the running agent's must be
+  # refused, not silently accepted. set -eu is active per-case, so the
+  # expected non-zero exit has to be caught by a conditional, not $?.
+  # other_node deliberately not `local`: the EXIT trap expands it after this
+  # function returns.
+  local overlapping out
+  overlapping="$(node_cidr)"
   other_node="cilium-smoke-other-node-$$"
-  trap '"$ETCDCTL" del "cilium-snap/ipam/claims/${other_node}" >/dev/null 2>&1 || true' EXIT
+  trap '"$CILIUMCTL" ipam release --node "$other_node" >/dev/null 2>&1 || true' EXIT
 
-  if out="$("$(ipam_reserve_bin)" claim "$other_node" "$host" "$port" "$overlapping" 2>&1)"; then
-    fail "cilium-ipam-reserve accepted an overlapping claim for a second node"
+  if out="$("$CILIUMCTL" ipam claim --node "$other_node" --range "$overlapping" 2>&1)"; then
+    fail "ciliumctl accepted an overlapping claim for a second node"
   fi
   assert_contains "$out" "overlaps node" "rejection names the colliding node"
 
@@ -83,27 +65,68 @@ test_ipam_collision_rejected() {
   assert_eq "" "$leaked" "the rejected claim was not written to etcd"
 }
 
+test_ipam_local_interface_rejected() {
+  # The host's own subnet can never be a pod block.
+  other_node="cilium-smoke-other-node-local-$$"
+  trap '"$CILIUMCTL" ipam release --node "$other_node" >/dev/null 2>&1 || true' EXIT
+
+  local iface prefix out
+  iface="$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')"
+  [ -n "$iface" ] || skip "no default-route interface"
+  prefix="$(ip -4 -o addr show dev "$iface" | awk '{print $4; exit}')"
+  [ -n "$prefix" ] || skip "default-route interface $iface has no IPv4 address"
+
+  if out="$("$CILIUMCTL" ipam claim --node "$other_node" --range "$prefix" 2>&1)"; then
+    fail "ciliumctl accepted a claim overlapping the host interface $prefix"
+  fi
+  assert_contains "$out" "overlaps" "rejection reports the overlap with $prefix"
+}
+
 test_ipam_disjoint_claim_accepted() {
   # A genuinely free range must still be claimable -- the check rejects
   # collisions, not every second claimant.
-  # other_node deliberately not `local`; see test_ipam_collision_rejected.
-  local host port out
-  read -r host port < <(etcd_host_port)
   other_node="cilium-smoke-other-node-disjoint-$$"
-  trap '"$ETCDCTL" del "cilium-snap/ipam/claims/${other_node}" >/dev/null 2>&1 || true' EXIT
+  trap '"$CILIUMCTL" ipam release --node "$other_node" >/dev/null 2>&1 || true' EXIT
 
-  if out="$("$(ipam_reserve_bin)" claim "$other_node" "$host" "$port" "172.31.0.0/16" 2>&1)"; then
+  local out
+  if out="$("$CILIUMCTL" ipam claim --node "$other_node" --range "172.31.0.0/16" 2>&1)"; then
     :
   else
     case "$out" in
-      *"overlaps node"*) skip "fixed disjoint-claim range 172.31.0.0/16 overlaps an existing reservation" ;;
-      *) fail "cilium-ipam-reserve rejected a disjoint range: $out" ;;
+      *"overlaps"*) skip "fixed disjoint-claim range 172.31.0.0/16 overlaps an existing reservation" ;;
+      *) fail "ciliumctl rejected a disjoint range: $out" ;;
     esac
   fi
 
   local claimed
   claimed="$("$ETCDCTL" get "cilium-snap/ipam/claims/${other_node}" --print-value-only)"
   assert_eq "172.31.0.0/16" "$claimed" "the disjoint claim was written to etcd"
+}
+
+test_ipam_carves_distinct_blocks() {
+  trap 'for n in smoke-n1 smoke-n2 smoke-n3 smoke-n4; do "$CILIUMCTL" ipam release --node "$n" >/dev/null 2>&1 || true; done' EXIT
+
+  local pool a b c again n
+  pool="$(cluster_pod_cidr)"
+  a="$("$CILIUMCTL" ipam claim --node smoke-n1 --range "")"
+  b="$("$CILIUMCTL" ipam claim --node smoke-n2 --range "")"
+  c="$("$CILIUMCTL" ipam claim --node smoke-n3 --range "")"
+  info "carved $a $b $c from $pool"
+
+  assert_ne "$a" "$b" "first two carved blocks differ"
+  assert_ne "$a" "$c" "first and third carved blocks differ"
+  assert_ne "$b" "$c" "second and third carved blocks differ"
+  for n in "$a" "$b" "$c"; do
+    ip_in_cidr "${n%%/*}" "$pool" || fail "carved block $n is outside the pool $pool"
+  done
+  log "ok: every carved block lies inside the pool"
+
+  again="$("$CILIUMCTL" ipam claim --node smoke-n2 --range "")"
+  assert_eq "$b" "$again" "repeating a claim returns the identical block"
+
+  "$CILIUMCTL" ipam release --node smoke-n2 >/dev/null
+  again="$("$CILIUMCTL" ipam claim --node smoke-n4 --range "")"
+  assert_eq "$b" "$again" "a released block is reused by the next claim"
 }
 
 test_identity_allocation_via_kvstore() {
@@ -148,7 +171,10 @@ test_routing_and_masquerade_configuration() {
   # Native routing plus masquerade requires an explicit native routing CIDR;
   # the agent turns that into the SNAT exclusion range.
   snat_exclusion="$(cilium_status_field '.masquerading["snat-exclusion-cidr-v4"]')"
-  assert_eq "$(snap_config NATIVE_ROUTING_CIDR)" "$snat_exclusion" \
+  local native
+  native="$(snap_config NATIVE_ROUTING_CIDR)"
+  [ -n "$native" ] || native="$(cluster_pod_cidr)"
+  assert_eq "$native" "$snat_exclusion" \
     "pod-to-pod traffic is excluded from SNAT"
 }
 

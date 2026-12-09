@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run the smoke suite inside a Multipass VM.
 #
-# The suite needs root, a real kernel and a free 127.0.0.1:2379, so it is not
+# The suite needs root, a real kernel and a free 127.0.0.1:2479, so it is not
 # safe to run on a workstation directly. This wrapper provisions (or reuses) a
 # VM, copies the snap and the tests in, and runs them there.
 #

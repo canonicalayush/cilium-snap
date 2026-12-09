@@ -1,0 +1,126 @@
+package gc
+
+import (
+	"context"
+	"strconv"
+	"strings"
+
+	"github.com/canonical/cilium-snap/ciliumd/internal/ipam"
+	"github.com/canonical/cilium-snap/ciliumd/internal/store"
+)
+
+const (
+	identityBase = "cilium/state/identities/v1"
+	masterPrefix = identityBase + "/id/"
+	slavePrefix  = identityBase + "/value/"
+	nodesPrefix  = "cilium/state/nodes/v1/"
+
+	// Identities cilium-agent allocates cluster-wide.
+	minIdentity = 256
+	maxIdentity = 65535
+)
+
+// IdentityCandidates returns the identity masters without any slave key as
+// key -> modification revision. A master identity/id/<n> holds the label
+// string L; every node using it holds identity/value/L/<node-ip> = <n>.
+func IdentityCandidates(ctx context.Context, s store.Store) (map[string]string, error) {
+	slaves, err := s.List(ctx, slavePrefix)
+	if err != nil {
+		return nil, err
+	}
+	// Label strings contain '/', so a key with prefix value/L/ may belong to a
+	// longer label string. Split at the last '/' to get the exact label string.
+	inUse := map[[2]string]bool{}
+	for _, kv := range slaves {
+		rest := strings.TrimPrefix(kv.Key, slavePrefix)
+		if i := strings.LastIndexByte(rest, '/'); i >= 0 {
+			inUse[[2]string{rest[:i], kv.Value}] = true
+		}
+	}
+
+	masters, err := s.List(ctx, masterPrefix)
+	if err != nil {
+		return nil, err
+	}
+	candidates := map[string]string{}
+	for _, kv := range masters {
+		idStr := strings.TrimPrefix(kv.Key, masterPrefix)
+		id, err := strconv.ParseUint(idStr, 10, 32)
+		if err != nil || id < minIdentity || id > maxIdentity || inUse[[2]string{kv.Value, idStr}] {
+			continue
+		}
+		candidates[kv.Key] = strconv.FormatInt(kv.ModRev, 10)
+	}
+	return candidates, nil
+}
+
+// deleteIfRev returns a Kind.Delete that deletes key if its modification
+// revision is still the revision in token.
+func deleteIfRev(s store.Store) func(ctx context.Context, key, token string) (bool, error) {
+	return func(ctx context.Context, key, token string) (bool, error) {
+		rev, err := strconv.ParseInt(token, 10, 64)
+		if err != nil {
+			return false, err
+		}
+		return s.DeleteIfRev(ctx, key, rev)
+	}
+}
+
+// IdentityKind is the kvstore identity master GC. Masters are deleted without
+// the allocator lock; cilium-agent re-creates a master that is deleted while
+// in use.
+func IdentityKind(s store.Store) Kind {
+	return Kind{
+		Name:       "identity",
+		Candidates: func(ctx context.Context) (map[string]string, error) { return IdentityCandidates(ctx, s) },
+		Delete:     deleteIfRev(s),
+	}
+}
+
+// ClaimCandidates returns the IPAM claims of nodes that are gone, as
+// key -> modification revision, never the claim of ownNode. A node is live
+// if k8sLive says so, or, if k8sLive is nil, if it has a node record in the
+// kvstore.
+func ClaimCandidates(ctx context.Context, s store.Store, ownNode string, k8sLive func(node string) (bool, error)) (map[string]string, error) {
+	claims, err := s.List(ctx, ipam.ClaimPrefix)
+	if err != nil {
+		return nil, err
+	}
+	registered := map[string]bool{}
+	if k8sLive == nil {
+		nodes, err := s.List(ctx, nodesPrefix)
+		if err != nil {
+			return nil, err
+		}
+		for _, kv := range nodes {
+			registered[kv.Key[strings.LastIndexByte(kv.Key, '/')+1:]] = true
+		}
+	}
+
+	candidates := map[string]string{}
+	for _, kv := range claims {
+		node := strings.TrimPrefix(kv.Key, ipam.ClaimPrefix)
+		if node == ownNode {
+			continue
+		}
+		live := registered[node]
+		if k8sLive != nil {
+			if live, err = k8sLive(node); err != nil {
+				return nil, err
+			}
+		}
+		if !live {
+			candidates[kv.Key] = strconv.FormatInt(kv.ModRev, 10)
+		}
+	}
+	return candidates, nil
+}
+
+// ClaimKind is the IPAM claim GC; see ClaimCandidates for k8sLive.
+func ClaimKind(s store.Store, ownNode string, k8sLive func(node string) (bool, error)) Kind {
+	return Kind{
+		Name:       "claim",
+		Candidates: func(ctx context.Context) (map[string]string, error) { return ClaimCandidates(ctx, s, ownNode, k8sLive) },
+		Delete:     deleteIfRev(s),
+	}
+}
