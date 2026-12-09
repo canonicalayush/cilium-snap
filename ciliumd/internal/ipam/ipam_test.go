@@ -161,7 +161,7 @@ func TestClaimInvalidOwnClaim(t *testing.T) {
 	tests := []struct{ name, claim, reason string }{
 		{"outside pool", "192.168.0.0/24", "outside pod CIDR 10.20.0.0/16"},
 		{"overlaps other node", "10.20.0.128/25", "overlaps node n2"},
-		{"unparseable", "garbage", "unparseable"},
+		{"unparsable", "garbage", "unparsable"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -244,7 +244,7 @@ func Claim(ctx context.Context, s store.Store, node, override string, localPrefi
 		reason := ""
 		switch {
 		case perr != nil:
-			reason = "unparseable"
+			reason = "unparsable"
 		case !base.Contains(p.Addr()) || p.Bits() < base.Bits():
 			reason = "outside pod CIDR " + base.String()
 		default:
