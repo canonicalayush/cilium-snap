@@ -91,14 +91,14 @@ kind: Pod
 metadata: {name: e2e-a, labels: {app: e2e-a}}
 spec:
   nodeName: $node1
-  containers: [{name: c, image: $E2E_CLIENT_IMAGE, command: [sleep, 3600]}]
+  containers: [{name: c, image: $E2E_CLIENT_IMAGE, command: [sleep, "3600"]}]
 ---
 apiVersion: v1
 kind: Pod
 metadata: {name: e2e-c, labels: {app: e2e-c}}
 spec:
   nodeName: $node1
-  containers: [{name: c, image: $E2E_CLIENT_IMAGE, command: [sleep, 3600]}]
+  containers: [{name: c, image: $E2E_CLIENT_IMAGE, command: [sleep, "3600"]}]
 ---
 apiVersion: v1
 kind: Pod
@@ -141,13 +141,15 @@ done
 stage "node 1: etcd, IPAM pool, CNI"
 n1 snap install etcd
 n1 snap set cilium-snap "pod-cidr=$E2E_POD_CIDR" "etcd-bind-address=$NODE1_IP:2479" \
-  "etcd-listen-url=http://$NODE1_IP:2479" "etcd-allowed-cidrs=$ETCD_ALLOWED_CIDRS"
+  "etcd-listen-url=http://$NODE1_IP:2479" "etcd-allowed-cidrs=$ETCD_ALLOWED_CIDRS" \
+  enable-auto-direct-node-routes=true
 n1 cilium-snap.setup-etcd --force
 n1 cilium-snap.install-cni
 n1 snap restart cilium-snap
 
 stage "node 2: remote etcd, CNI"
-n2 snap set cilium-snap "etcd-listen-url=http://$NODE1_IP:2479"
+n2 snap set cilium-snap "etcd-listen-url=http://$NODE1_IP:2479" \
+  enable-auto-direct-node-routes=true
 n2 cilium-snap.install-cni
 n2 snap restart cilium-snap
 

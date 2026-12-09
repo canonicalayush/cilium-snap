@@ -92,6 +92,11 @@ The pod CIDR and service CIDR are read from k8s-snap's args files
 every kubelet-managed pod its identity labels, so pods get connectivity with no
 manual steps.
 
+Cross-node pod traffic under the default `routing-mode=native` also requires
+routes to peer pod CIDRs: set `enable-auto-direct-node-routes=true` on every
+node when they share an L2 segment, switch to `routing-mode=tunnel`, or provide
+external / BGP routes.
+
 To switch to Kubernetes mode, run once on a control plane
 `sudo cilium-snap.setup-k8s`, then `sudo snap set cilium-snap mode=kubernetes`
 on every node.

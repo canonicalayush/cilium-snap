@@ -125,12 +125,17 @@ after its kvstore node record expires (15 minutes) plus two GC rounds;
 
 All nodes sharing one etcd instance must use the same cluster-name.
 
+With the default `routing-mode=native`, cross-node pod traffic requires routes
+to peer pod CIDRs: set `enable-auto-direct-node-routes=true` on every node if
+they share an L2 segment, use `routing-mode=tunnel`, or configure external /
+BGP routes.
+
 ## Security posture
 
 - etcd is plaintext HTTP without authentication; the iptables allow-list is
   its only protection, and IPv6 is not covered.
 - In kubernetes mode every node's kubelet identity (group `system:nodes`)
-  gets cluster-wide read access to core `secrets` (as well as pods, namespaces,
-  services, and nodes) and cluster-wide write access to CiliumNodes,
-  CiliumIdentities and CiliumEndpoints through `cilium/manifests/rbac.yaml`.
+  gets cluster-wide read access to pods, namespaces, services, and nodes,
+  and cluster-wide write access to CiliumNodes, CiliumIdentities and
+  CiliumEndpoints through `cilium/manifests/rbac.yaml`.
 - There is no credential rotation or revocation.
