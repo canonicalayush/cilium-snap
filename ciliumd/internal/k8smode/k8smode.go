@@ -57,7 +57,8 @@ func podCIDRsPatch(cidr string) ([]byte, error) {
 }
 
 // ensurePodCIDR sets spec.ipam.podCIDRs of the CiliumNode of node to the
-// result of claim, if the CiliumNode exists and has no pod CIDR yet.
+// result of claim, or returns an error if the CiliumNode already has a
+// different pod CIDR.
 func (c *Cluster) ensurePodCIDR(ctx context.Context, log *slog.Logger, node string, claim func() (string, error)) error {
 	obj, err := c.ciliumNodes.Get(ctx, node, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -66,12 +67,15 @@ func (c *Cluster) ensurePodCIDR(ctx context.Context, log *slog.Logger, node stri
 	if err != nil {
 		return err
 	}
-	if cidrs, _, _ := unstructured.NestedStringSlice(obj.Object, "spec", "ipam", "podCIDRs"); len(cidrs) > 0 {
-		return nil
-	}
 	cidr, err := claim()
 	if err != nil {
 		return err
+	}
+	if cidrs, _, _ := unstructured.NestedStringSlice(obj.Object, "spec", "ipam", "podCIDRs"); len(cidrs) > 0 {
+		if cidrs[0] != cidr {
+			return fmt.Errorf("CiliumNode %s has podCIDR %s but etcd claim is %s; release/delete CiliumNode or restore ipv4-range", node, cidrs[0], cidr)
+		}
+		return nil
 	}
 	patch, err := podCIDRsPatch(cidr)
 	if err != nil {

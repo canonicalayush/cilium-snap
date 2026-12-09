@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/canonical/cilium-snap/ciliumd/internal/store"
 )
@@ -45,7 +46,7 @@ func TestSweepTwoRounds(t *testing.T) {
 	}
 
 	// Round 1 only marks.
-	got, err := Sweep(ctx, s, "k", map[string]string{"a": "1", "b/c": "1"}, del)
+	got, err := Sweep(ctx, s, "k", map[string]string{"a": "1", "b/c": "1"}, 0, del)
 	if err != nil || len(got) != 0 || len(deleteCalls) != 0 {
 		t.Fatalf("round 1: deleted %v, calls %v, err %v", got, deleteCalls, err)
 	}
@@ -54,7 +55,7 @@ func TestSweepTwoRounds(t *testing.T) {
 	}
 
 	// Round 2: "a" unchanged is deleted; "b/c" changed token is re-marked; "d" is new.
-	got, err = Sweep(ctx, s, "k", map[string]string{"a": "1", "b/c": "2", "d": "1"}, del)
+	got, err = Sweep(ctx, s, "k", map[string]string{"a": "1", "b/c": "2", "d": "1"}, 0, del)
 	if err != nil || !slices.Equal(got, []string{"a"}) || !slices.Equal(deleteCalls, []string{"a@1"}) {
 		t.Fatalf("round 2: deleted %v, calls %v, err %v", got, deleteCalls, err)
 	}
@@ -63,7 +64,7 @@ func TestSweepTwoRounds(t *testing.T) {
 	}
 
 	// Round 3: "d" is no longer a candidate, so its mark goes; "b/c" now confirmed.
-	got, err = Sweep(ctx, s, "k", map[string]string{"b/c": "2"}, del)
+	got, err = Sweep(ctx, s, "k", map[string]string{"b/c": "2"}, 0, del)
 	if err != nil || !slices.Equal(got, []string{"b/c"}) {
 		t.Fatalf("round 3: deleted %v, err %v", got, err)
 	}
@@ -75,7 +76,7 @@ func TestSweepTwoRounds(t *testing.T) {
 func TestSweepKeepsOtherKindsMarks(t *testing.T) {
 	s := store.NewFake()
 	mustPut(t, s, MarkPrefix+"other/x", "1")
-	if _, err := Sweep(ctx, s, "k", nil, nil); err != nil {
+	if _, err := Sweep(ctx, s, "k", nil, 0, nil); err != nil {
 		t.Fatal(err)
 	}
 	if m := keys(t, s, MarkPrefix); !slices.Equal(m, []string{MarkPrefix + "other/x"}) {
@@ -86,13 +87,31 @@ func TestSweepKeepsOtherKindsMarks(t *testing.T) {
 func TestSweepChangedCandidateIsNotDeleted(t *testing.T) {
 	s := store.NewFake()
 	del := func(string, string) (bool, error) { return false, nil } // guarded delete lost the race
-	_, _ = Sweep(ctx, s, "k", map[string]string{"a": "1"}, del)
-	got, err := Sweep(ctx, s, "k", map[string]string{"a": "1"}, del)
+	_, _ = Sweep(ctx, s, "k", map[string]string{"a": "1"}, 0, del)
+	got, err := Sweep(ctx, s, "k", map[string]string{"a": "1"}, 0, del)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("deleted %v, err %v", got, err)
 	}
 	if m := keys(t, s, MarkPrefix); len(m) != 0 {
 		t.Fatalf("stale mark left behind: %v", m)
+	}
+}
+
+func TestSweepMinAge(t *testing.T) {
+	s := store.NewFake()
+	del := func(string, string) (bool, error) { return true, nil }
+	minAge := 25 * time.Millisecond
+
+	if got, err := Sweep(ctx, s, "k", map[string]string{"a": "1"}, minAge, del); err != nil || len(got) != 0 {
+		t.Fatalf("round 1: deleted %v, err %v", got, err)
+	}
+	// Immediate second round must not delete before minAge elapses.
+	if got, err := Sweep(ctx, s, "k", map[string]string{"a": "1"}, minAge, del); err != nil || len(got) != 0 {
+		t.Fatalf("round 2 before minAge: deleted %v, err %v", got, err)
+	}
+	time.Sleep(minAge + 5*time.Millisecond)
+	if got, err := Sweep(ctx, s, "k", map[string]string{"a": "1"}, minAge, del); err != nil || !slices.Equal(got, []string{"a"}) {
+		t.Fatalf("round 3 after minAge: deleted %v, err %v", got, err)
 	}
 }
 
@@ -145,13 +164,13 @@ func TestIdentityGCTwoRoundsAndGuard(t *testing.T) {
 	mustPut(t, s, slaves+"k8s:app=used;/10.0.0.1", "65002")
 	kinds := []Kind{IdentityKind(s)}
 
-	if err := Once(ctx, discard, s, kinds); err != nil {
+	if err := Once(ctx, discard, s, 0, kinds); err != nil {
 		t.Fatal(err)
 	}
 	if k := keys(t, s, masters); len(k) != 2 {
 		t.Fatalf("masters after one round: %v", k)
 	}
-	if err := Once(ctx, discard, s, kinds); err != nil {
+	if err := Once(ctx, discard, s, 0, kinds); err != nil {
 		t.Fatal(err)
 	}
 	if k := keys(t, s, masters); !slices.Equal(k, []string{masters + "65002"}) {
@@ -160,9 +179,9 @@ func TestIdentityGCTwoRoundsAndGuard(t *testing.T) {
 
 	// A master rewritten between the rounds is not deleted.
 	mustPut(t, s, masters+"65003", "k8s:app=late;")
-	_ = Once(ctx, discard, s, kinds)
+	_ = Once(ctx, discard, s, 0, kinds)
 	mustPut(t, s, masters+"65003", "k8s:app=late;")
-	_ = Once(ctx, discard, s, kinds)
+	_ = Once(ctx, discard, s, 0, kinds)
 	if k := keys(t, s, masters); !slices.Contains(k, masters+"65003") {
 		t.Fatalf("rewritten master was deleted: %v", k)
 	}
@@ -185,11 +204,13 @@ func TestClaimCandidates(t *testing.T) {
 	if err != nil || !slices.Equal(slices.Sorted(maps.Keys(got)), []string{"cilium-snap/ipam/claims/dead"}) {
 		t.Fatalf("kubernetes candidates = %v, err %v", got, err)
 	}
-	// Without a CiliumNode the node's claim is garbage, whatever the kvstore says.
-	none := func(string) (bool, error) { return false, nil }
-	got, _ = ClaimCandidates(ctx, s, "own", none)
-	if len(got) != 2 {
-		t.Fatalf("kubernetes candidates = %v, want alive and dead but not own", got)
+	// A node with a kvstore record stays live even when k8sLive returns false;
+	// a node live only in k8s also stays live.
+	mustPut(t, s, "cilium-snap/ipam/claims/k8s-only", "10.20.1.0/24")
+	k8sOnly := func(node string) (bool, error) { return node == "k8s-only", nil }
+	got, err = ClaimCandidates(ctx, s, "own", k8sOnly)
+	if err != nil || !slices.Equal(slices.Sorted(maps.Keys(got)), []string{"cilium-snap/ipam/claims/dead"}) {
+		t.Fatalf("mode-independent candidates = %v, err %v", got, err)
 	}
 }
 
@@ -197,8 +218,8 @@ func TestClaimGC(t *testing.T) {
 	s := store.NewFake()
 	mustPut(t, s, "cilium-snap/ipam/claims/smoke-dead", "10.20.9.0/24")
 	kinds := []Kind{ClaimKind(s, "me", nil)}
-	_ = Once(ctx, discard, s, kinds)
-	_ = Once(ctx, discard, s, kinds)
+	_ = Once(ctx, discard, s, 0, kinds)
+	_ = Once(ctx, discard, s, 0, kinds)
 	if k := keys(t, s, "cilium-snap/ipam/claims/"); len(k) != 0 {
 		t.Fatalf("claims: %v", k)
 	}
@@ -215,11 +236,11 @@ func TestOnceSkipsWhenLocked(t *testing.T) {
 		called = true
 		return nil, nil
 	}}
-	if err := Once(ctx, discard, s, []Kind{k}); err != nil || called {
+	if err := Once(ctx, discard, s, 0, []Kind{k}); err != nil || called {
 		t.Fatalf("Once under a held lock: err %v, ran %v", err, called)
 	}
 	unlock()
-	if err := Once(ctx, discard, s, []Kind{k}); err != nil || !called {
+	if err := Once(ctx, discard, s, 0, []Kind{k}); err != nil || !called {
 		t.Fatalf("Once after unlock: err %v, ran %v", err, called)
 	}
 }

@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/canonical/cilium-snap/ciliumd/internal/store"
@@ -32,15 +34,31 @@ type Kind struct {
 	Delete func(ctx context.Context, key, token string) (bool, error)
 }
 
+// parseMark splits a stored mark into its token and mark timestamp. Plain-token
+// marks without a timestamp are accepted with hasTime == false.
+func parseMark(val string) (token string, markedAt time.Time, hasTime bool) {
+	tok, ts, ok := strings.Cut(val, "\n")
+	if !ok {
+		return val, time.Time{}, false
+	}
+	ns, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil {
+		return val, time.Time{}, false
+	}
+	return tok, time.Unix(0, ns), true
+}
+
 // Sweep applies the two-round rule to one kind: a candidate is deleted when
-// the previous round marked it with the same token, otherwise it is marked.
-// Marks of keys that are no longer candidates are dropped.
-func Sweep(ctx context.Context, s store.Store, kind string, candidates map[string]string, del func(key, token string) (bool, error)) (deleted []string, err error) {
+// the previous round marked it with the same token and at least minAge has
+// elapsed since it was marked, otherwise it is marked. Marks of keys that are
+// no longer candidates are dropped.
+func Sweep(ctx context.Context, s store.Store, kind string, candidates map[string]string, minAge time.Duration, del func(key, token string) (bool, error)) (deleted []string, err error) {
 	prefix := MarkPrefix + kind + "/"
 	marks, err := s.List(ctx, prefix)
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now()
 	previous := make(map[string]string, len(marks))
 	for _, m := range marks {
 		previous[m.Key[len(prefix):]] = m.Value
@@ -60,8 +78,13 @@ func Sweep(ctx context.Context, s store.Store, kind string, candidates map[strin
 	sort.Strings(keys)
 	for _, key := range keys {
 		token := candidates[key]
-		if prev, ok := previous[key]; !ok || prev != token {
-			errs = append(errs, s.Put(ctx, prefix+key, token))
+		prev, ok := previous[key]
+		prevToken, markedAt, hasTime := parseMark(prev)
+		if !ok || prevToken != token {
+			errs = append(errs, s.Put(ctx, prefix+key, token+"\n"+strconv.FormatInt(now.UnixNano(), 10)))
+			continue
+		}
+		if minAge > 0 && hasTime && now.Sub(markedAt) < minAge {
 			continue
 		}
 		ok, err := del(key, token)
@@ -79,7 +102,7 @@ func Sweep(ctx context.Context, s store.Store, kind string, candidates map[strin
 
 // Once runs one GC round for all kinds under the cluster-wide GC lock. It does
 // nothing if another node holds the lock.
-func Once(ctx context.Context, log *slog.Logger, s store.Store, kinds []Kind) error {
+func Once(ctx context.Context, log *slog.Logger, s store.Store, minAge time.Duration, kinds []Kind) error {
 	unlock, ok, err := s.TryLock(ctx, GCLockName, lockTTL)
 	if err != nil {
 		return err
@@ -97,7 +120,7 @@ func Once(ctx context.Context, log *slog.Logger, s store.Store, kinds []Kind) er
 			errs = append(errs, fmt.Errorf("%s: %w", k.Name, err))
 			continue
 		}
-		deleted, err := Sweep(ctx, s, k.Name, candidates, func(key, token string) (bool, error) {
+		deleted, err := Sweep(ctx, s, k.Name, candidates, minAge, func(key, token string) (bool, error) {
 			return k.Delete(ctx, key, token)
 		})
 		for _, key := range deleted {
@@ -123,7 +146,7 @@ func Run(ctx context.Context, log *slog.Logger, s store.Store, interval time.Dur
 		}
 		ks, err := kinds()
 		if err == nil {
-			err = Once(ctx, log, s, ks)
+			err = Once(ctx, log, s, interval, ks)
 		}
 		if err != nil {
 			log.Error("garbage collection failed", "error", err)

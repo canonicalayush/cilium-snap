@@ -77,41 +77,56 @@ func IdentityKind(s store.Store) Kind {
 	}
 }
 
+// nodeLive reports whether node is live in either the kvstore or k8sLive.
+func nodeLive(ctx context.Context, s store.Store, node string, k8sLive func(node string) (bool, error)) (bool, error) {
+	nodes, err := s.List(ctx, nodesPrefix)
+	if err != nil {
+		return false, err
+	}
+	for _, kv := range nodes {
+		if kv.Key[strings.LastIndexByte(kv.Key, '/')+1:] == node {
+			return true, nil
+		}
+	}
+	if k8sLive != nil {
+		return k8sLive(node)
+	}
+	return false, nil
+}
+
 // ClaimCandidates returns the IPAM claims of nodes that are gone, as
 // key -> modification revision, never the claim of ownNode. A node is live
-// if k8sLive says so, or, if k8sLive is nil, if it has a node record in the
-// kvstore.
+// if it has a node record in the kvstore or if k8sLive says so.
 func ClaimCandidates(ctx context.Context, s store.Store, ownNode string, k8sLive func(node string) (bool, error)) (map[string]string, error) {
 	claims, err := s.List(ctx, ipam.ClaimPrefix)
 	if err != nil {
 		return nil, err
 	}
-	registered := map[string]bool{}
-	if k8sLive == nil {
-		nodes, err := s.List(ctx, nodesPrefix)
-		if err != nil {
-			return nil, err
-		}
-		for _, kv := range nodes {
-			registered[kv.Key[strings.LastIndexByte(kv.Key, '/')+1:]] = true
-		}
+	nodes, err := s.List(ctx, nodesPrefix)
+	if err != nil {
+		return nil, err
+	}
+	registered := make(map[string]bool, len(nodes))
+	for _, kv := range nodes {
+		registered[kv.Key[strings.LastIndexByte(kv.Key, '/')+1:]] = true
 	}
 
 	candidates := map[string]string{}
 	for _, kv := range claims {
 		node := strings.TrimPrefix(kv.Key, ipam.ClaimPrefix)
-		if node == ownNode {
+		if node == ownNode || registered[node] {
 			continue
 		}
-		live := registered[node]
 		if k8sLive != nil {
-			if live, err = k8sLive(node); err != nil {
+			live, err := k8sLive(node)
+			if err != nil {
 				return nil, err
 			}
+			if live {
+				continue
+			}
 		}
-		if !live {
-			candidates[kv.Key] = strconv.FormatInt(kv.ModRev, 10)
-		}
+		candidates[kv.Key] = strconv.FormatInt(kv.ModRev, 10)
 	}
 	return candidates, nil
 }
@@ -121,6 +136,21 @@ func ClaimKind(s store.Store, ownNode string, k8sLive func(node string) (bool, e
 	return Kind{
 		Name:       "claim",
 		Candidates: func(ctx context.Context) (map[string]string, error) { return ClaimCandidates(ctx, s, ownNode, k8sLive) },
-		Delete:     deleteIfRev(s),
+		Delete: func(ctx context.Context, key, token string) (bool, error) {
+			rev, err := strconv.ParseInt(token, 10, 64)
+			if err != nil {
+				return false, err
+			}
+			unlock, err := s.Lock(ctx, ipam.LockName, lockTTL)
+			if err != nil {
+				return false, err
+			}
+			defer unlock()
+			live, err := nodeLive(ctx, s, strings.TrimPrefix(key, ipam.ClaimPrefix), k8sLive)
+			if err != nil || live {
+				return false, err
+			}
+			return s.DeleteIfRev(ctx, key, rev)
+		},
 	}
 }

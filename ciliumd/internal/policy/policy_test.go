@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -122,8 +123,35 @@ func TestInstallRemoveList(t *testing.T) {
 
 func TestInstallTempFileIsIgnoredByAgent(t *testing.T) {
 	// The temporary name must not be loadable by the agent: not a .yaml file.
-	if fileNameError(".allow-a.yaml.tmp") == nil {
+	if fileNameError(".allow-a.yaml.12345.tmp") == nil {
 		t.Fatal("temporary file name would be loaded by cilium-agent")
+	}
+}
+
+func TestInstallConcurrent(t *testing.T) {
+	dir, src := t.TempDir(), t.TempDir()
+	good := filepath.Join(src, "allow-a.yaml")
+	write(t, good, goodCCNP)
+
+	const n = 8
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- Install(discard, dir, "default", good)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Install failed: %v", err)
+		}
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 || entries[0].Name() != "allow-a.yaml" {
+		t.Fatalf("directory after concurrent installs: %v", entries)
 	}
 }
 

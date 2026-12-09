@@ -81,14 +81,25 @@ func TestEnsurePodCIDR(t *testing.T) {
 		}
 	})
 
-	t.Run("already set: no claim, no patch", func(t *testing.T) {
+	t.Run("already set to matching CIDR: no patch", func(t *testing.T) {
 		claimed = 0
-		c, dyn := newCluster([]runtime.Object{ciliumNode("n1", "u1", "10.20.9.0/24")})
+		c, dyn := newCluster([]runtime.Object{ciliumNode("n1", "u1", "10.20.1.0/24")})
 		if err := c.ensurePodCIDR(ctx, discard, "n1", claim); err != nil {
 			t.Fatal(err)
 		}
-		if claimed != 0 || patchCount(dyn) != 0 {
+		if claimed != 1 || patchCount(dyn) != 0 {
 			t.Fatalf("claimed %d times, %d patches", claimed, patchCount(dyn))
+		}
+	})
+
+	t.Run("already set to different CIDR: returns error and no patch", func(t *testing.T) {
+		claimed = 0
+		c, dyn := newCluster([]runtime.Object{ciliumNode("n1", "u1", "10.20.9.0/24")})
+		if err := c.ensurePodCIDR(ctx, discard, "n1", claim); err == nil {
+			t.Fatal("expected error for mismatched podCIDR")
+		}
+		if patchCount(dyn) != 0 {
+			t.Fatal("patched despite podCIDR mismatch")
 		}
 	})
 

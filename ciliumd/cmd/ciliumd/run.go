@@ -56,18 +56,17 @@ func (a *app) gcCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			kinds := a.gcKinds(cmd.Context(), s)
 			if !once {
-				gc.Run(cmd.Context(), a.log, s, a.cfg.GCInterval, kinds)
+				gc.Run(cmd.Context(), a.log, s, a.cfg.GCInterval, a.gcKinds(cmd.Context(), s))
 				return nil
 			}
 			ctx, cancel := context.WithTimeout(cmd.Context(), cliTimeout)
 			defer cancel()
-			ks, err := kinds()
+			ks, err := a.gcKinds(ctx, s)()
 			if err != nil {
 				return err
 			}
-			return gc.Once(ctx, a.log, s, ks)
+			return gc.Once(ctx, a.log, s, 0, ks)
 		},
 	}
 	cmd.Flags().BoolVar(&once, "once", false, "run a single round and exit")
