@@ -37,7 +37,9 @@ cilium::util::url_hostport() {
 cilium::util::wait_etcd() {
   local wait="${ETCD_WAIT_SECONDS:-60}" elapsed=0
   while true; do
-    if ETCDCTL_API=3 timeout 5 "$SNAP/usr/bin/etcdctl" --endpoints "$ETCD_ENDPOINT" endpoint health >/dev/null 2>&1; then
+    # The endpoint goes in via ETCDCTL_ENDPOINTS, not --endpoints: etcdctl 3.4
+    # aborts when both are set, and callers (the smoke suite) export the former.
+    if ETCDCTL_API=3 ETCDCTL_ENDPOINTS="$ETCD_ENDPOINT" timeout 5 "$SNAP/usr/bin/etcdctl" endpoint health >/dev/null 2>&1; then
       return 0
     fi
     [ "$elapsed" -lt "$wait" ] || break
