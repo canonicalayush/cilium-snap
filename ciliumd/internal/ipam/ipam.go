@@ -212,7 +212,6 @@ func Claim(ctx context.Context, s store.Store, node, override string, localPrefi
 	if err != nil {
 		return "", err
 	}
-	own, hasOwn := all[node]
 	others := make(map[string]netip.Prefix, len(all))
 	for n, c := range all {
 		if n != node {
@@ -229,10 +228,9 @@ func Claim(ctx context.Context, s store.Store, node, override string, localPrefi
 		if reason := conflict(p, others, svc, localPrefixes); reason != "" {
 			return "", fmt.Errorf("range %s %s", p, reason)
 		}
-		if !hasOwn || own != p {
-			if err := s.Put(ctx, key, p.String()); err != nil {
-				return "", err
-			}
+		// Always write to bump ModRev and invalidate any pending GC mark.
+		if err := s.Put(ctx, key, p.String()); err != nil {
+			return "", err
 		}
 		return p.String(), nil
 	}
@@ -252,6 +250,10 @@ func Claim(ctx context.Context, s store.Store, node, override string, localPrefi
 		}
 		if reason != "" {
 			return "", fmt.Errorf("claim %s for node %s is invalid (%s): run cilium-snap.ciliumctl ipam release --node %s", v, node, reason, node)
+		}
+		// Refresh the key so a restarting node bumps ModRev and fences pending GC.
+		if err := s.Put(ctx, key, p.Masked().String()); err != nil {
+			return "", err
 		}
 		return p.Masked().String(), nil
 	}

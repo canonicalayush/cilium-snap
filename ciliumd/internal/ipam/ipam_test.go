@@ -91,8 +91,8 @@ func TestClaimCarvesAndIsIdempotent(t *testing.T) {
 	if err != nil || again != got["n2"] {
 		t.Fatalf("repeat claim = %q, %v", again, err)
 	}
-	if _, rev2, _, _ := s.Get(ctx, ClaimPrefix+"n2"); rev2 != rev {
-		t.Error("repeat claim wrote to the store")
+	if _, rev2, _, _ := s.Get(ctx, ClaimPrefix+"n2"); rev2 <= rev {
+		t.Errorf("repeat claim did not bump ModRev (%d -> %d)", rev, rev2)
 	}
 
 	if err := Release(ctx, s, "n2"); err != nil {
