@@ -135,12 +135,10 @@ cilium::cni::ensure_binary() {
   fi
 }
 
-# Deletes exactly the CNI files install-cni recorded.
+# Deletes exactly the CNI files install-cni recorded in $SNAP_COMMON/installed-cni.
 # Example: 'cilium::remove::cni'
 cilium::remove::cni() {
   local manifest="$SNAP_COMMON/installed-cni" file
-  rm -f "${CNI_CONF_DIR:-/etc/cni/net.d}/05-cilium.conflist"
-  rm -f "${CNI_BIN_DIR:-/opt/cni/bin}/cilium-cni"
   [ -f "$manifest" ] || return 0
   while IFS= read -r file; do
     [ -z "$file" ] || rm -f -- "$file"
@@ -151,47 +149,73 @@ cilium::remove::cni() {
 # Refuses a non-loopback etcd bind without an allow-list.
 # Example: 'cilium::etcd::validate_bind'
 cilium::etcd::validate_bind() {
-  case "${ETCD_BIND_ADDRESS%:*}" in
+  local host="${ETCD_BIND_ADDRESS%:*}"
+  case "$host" in
     127.* | localhost) return 0 ;;
-    0.0.0.0 | :: | '[::]')
-      echo "refusing to bind etcd to wildcard address ${ETCD_BIND_ADDRESS%:*}; use a concrete host IP" >&2
+    0.0.0.0 | *:*)
+      echo "refusing to bind etcd to $host: only concrete IPv4 addresses or loopback are supported" >&2
       return 1
       ;;
   esac
   if [ -z "${ETCD_ALLOWED_CIDRS//[ ,]/}" ]; then
-    echo "refusing to bind etcd to ${ETCD_BIND_ADDRESS%:*} without etcd-allowed-cidrs" >&2
+    echo "refusing to bind etcd to $host without etcd-allowed-cidrs" >&2
     return 1
   fi
 }
 
 # Restricts the etcd client and peer ports to loopback plus ETCD_ALLOWED_CIDRS.
+# Does not tear down existing rules on loopback config; setup-etcd calls
+# cilium::remove::firewall only after etcd has actually rebound to loopback.
 # Example: 'cilium::etcd::firewall'
+cilium::etcd::_populate_firewall_chain() {
+  local target="$1" cidr
+  shift
+  iptables -w -A "$target" -i lo -j ACCEPT
+  iptables -w -A "$target" -s 127.0.0.0/8 -j ACCEPT
+  for cidr in "$@"; do
+    [ -z "$cidr" ] || iptables -w -A "$target" -s "$cidr" -j ACCEPT
+  done
+  iptables -w -A "$target" -j DROP
+}
+
 cilium::etcd::firewall() {
-  local chain=CILIUM-SNAP-ETCD cidr port
-  local -a cidrs=()
+  local chain=CILIUM-SNAP-ETCD tmp=CILIUM-SNAP-ETCD-NEW port rule
+  local client_port="${ETCD_BIND_ADDRESS##*:}" peer_port="${ETCD_PEER_ADDRESS##*:}"
+  local -a cidrs=() args=()
 
   case "${ETCD_BIND_ADDRESS%:*}" in
-    127.* | localhost)
-      cilium::remove::firewall
-      return 0
-      ;;
+    127.* | localhost) return 0 ;;
   esac
   cilium::etcd::validate_bind
-  cilium::remove::firewall
 
-  iptables -w -N "$chain" 2>/dev/null || iptables -w -F "$chain"
-  iptables -w -A "$chain" -i lo -j ACCEPT
-  iptables -w -A "$chain" -s 127.0.0.0/8 -j ACCEPT
   IFS=', ' read -r -a cidrs <<< "$ETCD_ALLOWED_CIDRS"
-  for cidr in "${cidrs[@]}"; do
-    [ -z "$cidr" ] || iptables -w -A "$chain" -s "$cidr" -j ACCEPT
-  done
-  iptables -w -A "$chain" -j DROP
 
-  for port in "${ETCD_BIND_ADDRESS##*:}" "${ETCD_PEER_ADDRESS##*:}"; do
+  # Build validated rules in a staging chain first so a bad rule never drops
+  # active protection; jump to $tmp at rule 1 while replacing $chain's body.
+  iptables -w -N "$tmp" 2>/dev/null || iptables -w -F "$tmp"
+  cilium::etcd::_populate_firewall_chain "$tmp" "${cidrs[@]}"
+
+  iptables -w -N "$chain" 2>/dev/null || true
+  for port in "$client_port" "$peer_port"; do
     iptables -w -C INPUT -p tcp --dport "$port" -j "$chain" 2>/dev/null ||
       iptables -w -I INPUT -p tcp --dport "$port" -j "$chain"
   done
+
+  iptables -w -I "$chain" 1 -j "$tmp"
+  while iptables -w -D "$chain" 2 2>/dev/null; do :; done
+  cilium::etcd::_populate_firewall_chain "$chain" "${cidrs[@]}"
+  iptables -w -D "$chain" 1
+  iptables -w -F "$tmp" 2>/dev/null || true
+  iptables -w -X "$tmp" 2>/dev/null || true
+  # Prune stale INPUT jumps for ports no longer configured.
+  while IFS= read -r rule; do
+    case "$rule" in
+      *"--dport $client_port "* | *"--dport $peer_port "*) continue ;;
+    esac
+    read -r -a args <<< "$rule"
+    args[0]=-D
+    iptables -w "${args[@]}" || true
+  done < <(iptables -w -S INPUT 2>/dev/null | grep -- "-j $chain\$" || true)
 }
 
 # Removes the etcd firewall chain and the INPUT jumps to it.

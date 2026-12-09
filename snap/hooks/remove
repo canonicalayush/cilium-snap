@@ -10,4 +10,12 @@ cilium::common::setup_env
 
 timeout 10 "$SNAP/bin/ciliumd" ipam release || true
 cilium::remove::cni
-cilium::remove::firewall
+
+# Only tear down the etcd firewall if etcd is not actively listening on a
+# non-loopback address; otherwise keep it to avoid exposing unauthenticated etcd.
+if ! snap services etcd 2>/dev/null | awk 'NR==2 {exit ($3=="active" ? 0 : 1)}' ||
+   grep -qE '^listen-client-urls:[[:space:]]*http://(127\.|localhost)' /var/snap/etcd/common/etcd.conf.yml 2>/dev/null; then
+  cilium::remove::firewall
+else
+  echo "warning: keeping CILIUM-SNAP-ETCD firewall rules because etcd is still active on a non-loopback address" >&2
+fi
