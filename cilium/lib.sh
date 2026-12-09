@@ -180,10 +180,21 @@ cilium::etcd::_populate_firewall_chain() {
   iptables -w -A "$target" -j DROP
 }
 
+cilium::etcd::_lock_firewall() {
+  local lock_dir="${SNAP_COMMON:-/run}"
+  mkdir -p "$lock_dir"
+  exec {CILIUM_FW_LOCK_FD}>"$lock_dir/etcd-firewall.lock"
+  flock "$CILIUM_FW_LOCK_FD"
+}
+
+cilium::etcd::_unlock_firewall() {
+  exec {CILIUM_FW_LOCK_FD}>&-
+}
+
 cilium::etcd::firewall() {
-  local chain=CILIUM-SNAP-ETCD tmp=CILIUM-SNAP-ETCD-NEW port rule
+  local chain=CILIUM-SNAP-ETCD tmp=CILIUM-SNAP-ETCD-NEW port
   local client_port="${ETCD_BIND_ADDRESS##*:}" peer_port="${ETCD_PEER_ADDRESS##*:}"
-  local -a cidrs=() args=()
+  local -a cidrs=()
 
   case "${ETCD_BIND_ADDRESS%:*}" in
     127.* | localhost) return 0 ;;
@@ -192,6 +203,7 @@ cilium::etcd::firewall() {
 
   IFS=', ' read -r -a cidrs <<< "$ETCD_ALLOWED_CIDRS"
 
+  cilium::etcd::_lock_firewall
   # Build validated rules in a staging chain first so a bad rule never drops
   # active protection; jump to $tmp at rule 1 while replacing $chain's body.
   iptables -w -N "$tmp" 2>/dev/null || iptables -w -F "$tmp"
@@ -209,7 +221,19 @@ cilium::etcd::firewall() {
   iptables -w -D "$chain" 1
   iptables -w -F "$tmp" 2>/dev/null || true
   iptables -w -X "$tmp" 2>/dev/null || true
-  # Prune stale INPUT jumps for ports no longer configured.
+  cilium::etcd::_unlock_firewall
+}
+
+# Prunes INPUT jumps to CILIUM-SNAP-ETCD for ports no longer configured.
+# Called by setup-etcd only after etcd has restarted on the new port.
+# Example: 'cilium::etcd::prune_firewall_ports'
+cilium::etcd::prune_firewall_ports() {
+  local chain=CILIUM-SNAP-ETCD rule
+  local client_port="${ETCD_BIND_ADDRESS##*:}" peer_port="${ETCD_PEER_ADDRESS##*:}"
+  local -a args=()
+
+  command -v iptables >/dev/null 2>&1 || return 0
+  cilium::etcd::_lock_firewall
   while IFS= read -r rule; do
     case "$rule" in
       *"--dport $client_port "* | *"--dport $peer_port "*) continue ;;
@@ -218,6 +242,7 @@ cilium::etcd::firewall() {
     args[0]=-D
     iptables -w "${args[@]}" || true
   done < <(iptables -w -S INPUT 2>/dev/null | grep -- "-j $chain\$" || true)
+  cilium::etcd::_unlock_firewall
 }
 
 # Removes the etcd firewall chain and the INPUT jumps to it.
@@ -227,6 +252,7 @@ cilium::remove::firewall() {
   local -a args
 
   command -v iptables >/dev/null 2>&1 || return 0
+  cilium::etcd::_lock_firewall
   while IFS= read -r rule; do
     read -r -a args <<< "$rule"
     args[0]=-D
@@ -234,6 +260,7 @@ cilium::remove::firewall() {
   done < <(iptables -w -S INPUT 2>/dev/null | grep -- "-j $chain\$" || true)
   iptables -w -F "$chain" 2>/dev/null || true
   iptables -w -X "$chain" 2>/dev/null || true
+  cilium::etcd::_unlock_firewall
 }
 
 # Runs kubectl (or `k8s kubectl` when absent) against the given kubeconfig.

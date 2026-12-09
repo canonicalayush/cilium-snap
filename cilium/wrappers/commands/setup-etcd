@@ -66,6 +66,7 @@ snap start --enable etcd
 snap restart etcd
 case "${ETCD_BIND_ADDRESS%:*}" in
   127.* | localhost) cilium::remove::firewall ;;
+  *) cilium::etcd::prune_firewall_ports ;;
 esac
 echo "etcd snap configured and started, listening on ${ETCD_BIND_ADDRESS}"
 # Wait and initialise against the bind address just written, even if
