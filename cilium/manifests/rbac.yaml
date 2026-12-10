@@ -1,0 +1,59 @@
+# RBAC for running cilium-agent (and ciliumd) with each node's kubelet
+# credentials (group system:nodes), applied by cilium-snap.setup-k8s. There is
+# no cilium-operator, so every node also writes its own CiliumNode.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cilium-snap
+rules:
+  - apiGroups: [""]
+    resources: [pods, namespaces, services, nodes]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    verbs: [get, list, watch]
+  - apiGroups: [cilium.io]
+    resources:
+      - ciliumnetworkpolicies
+      - ciliumclusterwidenetworkpolicies
+      - ciliumcidrgroups
+      - ciliumloadbalancerippools
+      - ciliuml2announcementpolicies
+      - ciliumpodippools
+      - ciliumnodeconfigs
+    verbs: [list, watch]
+  - apiGroups: [cilium.io]
+    resources: [ciliumnodes]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [cilium.io]
+    resources: [ciliumnodes/status]
+    verbs: [get, update, patch]
+  - apiGroups: [cilium.io]
+    resources: [ciliumidentities]
+    verbs: [get, list, watch, create, update, delete]
+  - apiGroups: [cilium.io]
+    resources: [ciliumendpoints]
+    verbs: [get, list, watch, create, delete, patch]
+  - apiGroups: [cilium.io]
+    resources: [ciliumendpoints/status]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cilium-snap
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cilium-snap
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: system:nodes

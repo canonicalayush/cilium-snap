@@ -1,21 +1,25 @@
 # Architecture
 
-cilium-snap packages Cilium's agent to run on a single host with no
-Kubernetes apiserver.
+cilium-snap packages Cilium's agent to run on every node of a k8s-snap
+cluster (without `cilium-operator`) or on a single host with no apiserver,
+supporting both `standalone` (kvstore/etcd) and `kubernetes` (CRD/apiserver)
+modes.
 
 ![cilium-snap architecture](cilium-snap-architecture.svg)
 
 The editable source for this diagram is
 [cilium-snap-architecture.excalidraw](cilium-snap-architecture.excalidraw),
 open it at [excalidraw.com](https://excalidraw.com).
+Note: the diagram predates the `ciliumd` refactor (it still depicts
+`cilium-agent-wrapper` and `cilium-ipam-reserve`).
 
 ## Why no apiserver
 
 Under Kubernetes, Cilium gets identity allocation, policy distribution and
-load-balancer state from apiserver-registered CRDs. Without an apiserver
-the agent needs a kvstore instead. This is not optional: leaving --kvstore
-unset silently switches identity-allocation-mode to crd, which then blocks
-forever waiting for an apiserver that does not exist.
+load-balancer state from apiserver-registered CRDs. In `standalone` mode
+(no apiserver), the agent needs a kvstore instead. This is not optional:
+leaving --kvstore unset silently switches identity-allocation-mode to crd,
+which then blocks forever waiting for an apiserver that does not exist.
 
 This snap closes that gap with the separately-installed
 [etcd snap](https://snapcraft.io/etcd) as a hard runtime dependency,
@@ -26,9 +30,11 @@ source evidence, in findings/crd-replacement.md and
 findings/etcd-role.md (agent-summarised research docs, see
 findings.md). Short version: etcd carries three state families for this
 snap, identities, node records, and pod IP-to-identity mappings, and
-the agent both writes and reads all three back. Network policy
-distribution and load-balancer state have no delivery mechanism in this
-snap yet.
+the agent both writes and reads all three back. In `standalone` mode,
+network policy distribution and load-balancer state have no delivery
+mechanism (other than static policy files, see configuration.md); in
+`kubernetes` mode, policies and Services/EndpointSlices come from the
+apiserver.
 
 ## Build time
 
@@ -38,20 +44,23 @@ snapcraft.yaml builds these parts, in order:
   builds.
 - **cilium**: builds cilium-agent, cilium-dbg, hubble, the CNI plugin, and
   the eBPF datapath C sources from build-scripts/components/cilium
-  (pinned v1.20.0).
+  (pinned v1.20.0), and copies the ten Cilium CRD manifests the agent uses
+  to `cilium/manifests/crds/`.
 - **cni-plugins**: builds the reference CNI plugins (loopback, portmap,
   host-local), pinned v1.9.1.
 - **llvm**: stages clang-18 and llvm-18. This is a runtime dependency, not
   just a build one: the agent shells out to clang to compile datapath
   templates while running.
-- **runtime-deps**: stages iproute2, iptables, ipset, kmod, bpftool, and
-  etcd-client (etcdctl, used only by cilium-ipam-reserve, not the etcd
-  server).
-- **wrappers**: dumps snap/local/ into the snap payload.
+- **runtime-deps**: stages iproute2, iptables, ipset, kmod, libatomic1,
+  bpftool, rsync, and etcd-client (etcdctl, used by the wrappers to wait
+  for etcd, not the etcd server).
+- **cilium-scripts**: installs the repository's `cilium/` directory
+  (wrappers, `lib.sh`, `defaults.env`, `manifests/rbac.yaml`) as `$SNAP/cilium`.
+- **ciliumd**: builds the Go helper in `ciliumd/` to `$SNAP/bin/ciliumd`.
 
-Each component in build-scripts/components/ has a repository URL, a
-pinned version (tag or full commit SHA), and a build.sh. build-component.sh
-clones the pin and runs the build script.
+Each upstream component in build-scripts/components/ has a repository URL,
+a pinned version (tag or full commit SHA), and a build.sh.
+build-component.sh clones the pin and runs the build script.
 
 Confinement is classic: the agent mounts bpffs and cgroup2, attaches tc
 and XDP programs, drives netlink and iptables, and writes CNI files to the
@@ -59,79 +68,98 @@ host. None of that works under strict confinement.
 
 ## Apps
 
-- **cilium-agent**: daemon, runs bin/cilium-agent-wrapper.
+- **cilium-agent**: daemon, runs `cilium/wrappers/services/cilium-agent`.
+- **ciliumd**: daemon, runs `ciliumd run` (label sync and GC in standalone
+  mode, the CiliumNode podCIDR loop in kubernetes mode).
+- **ciliumctl**: the ciliumd CLI (`ipam`, `gc`, `policy`, `node-name`).
 - **cilium-dbg**, **hubble**: debug and observability CLIs.
-- **install-cni**, **setup-etcd**: one-shot commands.
+- **install-cni**, **setup-etcd**, **setup-k8s**: one-shot commands.
 
-cilium-ipam-reserve is an internal helper, not a declared app.
+## Code layout
+
+Wrappers stay thin (source `cilium/lib.sh`, call `cilium::common::setup_env`,
+wait, exec). Shared shell lives in `cilium/lib.sh` as
+`cilium::<category>::<name>` functions. Everything with logic is Go in
+`ciliumd/`: `internal/ipam` (carver), `labelsync`, `gc`, `policy`, `k8smode`,
+over a small `store` interface (etcd, plus an in-memory fake for tests).
 
 ## Lifecycle hooks
 
-- **install** (once): creates the state and lib directories.
-- **configure** (on install and every `snap set`): reads each config key
-  through snapctl, falling back to defaults.env, and renders
-  $SNAP_DATA/config.env. Restarts cilium-agent only if the rendered file
-  changed and the service is already running.
-- **remove** (once): deletes the host-installed CNI files and releases
-  this node's IPAM claim from etcd, best effort.
+- **install** (once): creates the state, lib and policy directories.
+- **configure** (on install and every `snap set`): validates the config
+  keys, reads each through snapctl, falling back to defaults.env, and
+  renders $SNAP_DATA/config.env. Restarts cilium-agent and ciliumd only if
+  the rendered file changed and the services are already running.
+- **remove** (once): releases this node's IPAM claim and node records from
+  etcd (best effort), deletes exactly the CNI files install-cni recorded, and
+  removes the etcd firewall chain.
 
 ## Agent startup sequence
 
-cilium-agent-wrapper is the daemon's actual entrypoint. On every start it:
+The cilium-agent wrapper is the daemon's actual entrypoint. On every start it:
 
 1. Sources defaults.env, then config.env.
-2. Creates the state, lib and run directories.
+2. Creates the state, lib, policy and run directories.
 3. Mounts bpffs and cgroup2 if not already mounted.
 4. Refreshes the eBPF datapath sources into a writable directory (the
    agent compiles them at runtime, so lib-dir must be writable).
-5. Polls the configured etcd endpoint until it answers.
-6. Calls cilium-ipam-reserve to claim this node's pod CIDR in etcd.
-7. Auto-detects the egress interface if none is configured.
-8. Builds the flag set and execs cilium-agent.
+5. Restores cilium-cni in /opt/cni/bin (k8s-snap removal wipes it) and
+   applies the etcd firewall when etcd is bound beyond loopback.
+6. Waits for etcd to report healthy; exits non-zero if it does not.
+7. Resolves the node name and claims this node's pod CIDR
+   (`ciliumd ipam claim`).
+8. Quarantines invalid static policy files.
+9. Builds the flag set for the configured mode and execs cilium-agent.
 
---kvstore=etcd and --identity-allocation-mode=kvstore are hard-coded,
-never exposed as a config key, because of the apiserver-fallback failure
-mode above.
+In standalone mode `--kvstore=etcd` and `--identity-allocation-mode=kvstore`
+are hard-coded, never exposed as a config key, because of the apiserver-fallback
+failure mode above. In kubernetes mode the agent gets `--enable-k8s=true`,
+CRD identities and `--ipam=cluster-pool --ipv4-range=auto`.
 
-## IPAM collision guard
+## Operator duties, replaced
 
-cluster-pool IPAM normally gets non-overlapping per-node CIDRs from
-cilium-operator, which this snap does not ship. Instead each host's admin
-sets its pod range by hand. Nothing upstream checks that choice against
-other nodes sharing the same etcd, so two overlapping ranges could make
-auto-direct-node-routes install routes that steer one node's pod traffic
-at another node's pods.
+With no cilium-operator, `ciliumd` covers what matters:
 
-cilium-ipam-reserve closes that gap. Before every agent start, and on
-clean removal, it:
+| Operator duty | Replacement |
+|---|---|
+| Per-node CIDR allocation (cluster-pool) | `ciliumd ipam`: carves a free block from the pool in etcd under an etcd lock, rejecting overlaps with other claims, the service CIDR and local interfaces. Claims live at `cilium-snap/ipam/claims/<node>`. |
+| CiliumNode `spec.ipam.podCIDRs` (kubernetes mode) | `ciliumd run` patches it from the claim every 5 s. |
+| CRD registration | `setup-k8s` applies the CRD YAML the operator would have registered, plus RBAC. |
+| kvstore identity GC | `ciliumd` GC, two-round rule. |
+| CiliumNode GC | `ciliumd` GC (kubernetes mode). |
+| Pod labels (standalone, no apiserver) | `ciliumd` label sync from the kubelet pod list. |
+| CNP validation | `ciliumctl policy validate`. |
 
-1. Takes an etcd lock so two agents starting at once cannot both claim
-   overlapping ranges.
-2. Scans other nodes' claims and checks for CIDR overlap.
-3. Refuses to start on any collision with a different node's claim.
-4. On removal, releases the claim so another node can reuse the range.
+## IPAM claims
 
-Claims are not lease-bound: a node that disappears without a clean
-removal leaves its claim in etcd until an operator clears it by hand.
-This is deliberate, failing loudly beats silently expiring a claim.
+Claims are not lease-bound: a node that disappears without a clean removal
+leaves its claim until GC removes it (its kvstore node record, which is leased
+for 15 minutes, is gone and the claim was a candidate in two consecutive GC
+rounds). Overlap and exhaustion errors are explicit: `overlaps node <n>`,
+`overlaps service CIDR`, `overlaps local interface <prefix>`,
+`ipam pool <base> exhausted`.
 
 ## etcd and CNI setup
 
 setup-etcd is a one-shot command, run once on the host that will serve
-etcd. It renders the etcd snap's config file, enables periodic
-compaction (the agent writes heartbeat keys continuously), and warns if
-the bind address is not loopback-only (the config carries no TLS or
-auth).
+etcd. It renders the etcd snap's config file (ports 2479/2480), enables
+periodic compaction (the agent writes heartbeat keys continuously), refuses
+a non-loopback bind without `etcd-allowed-cidrs` (the config carries no TLS
+or auth) and otherwise installs the iptables allow-list, then initialises
+the IPAM pool.
 
-install-cni is a one-shot command that copies the Cilium CNI plugin and
-the reference plugins onto the host, and writes the CNI conflist. There
-is no kubelet here to do this, so the snap does it directly.
+install-cni is a one-shot command that installs the Cilium CNI plugin, any
+reference plugin not already present, and the CNI conflist, recording what it
+created. There is no kubelet here to do this, so the snap does it directly.
 
 ## Runtime directory layout
 
 - $SNAP_DATA/config.env: rendered configuration.
 - $SNAP_COMMON/cilium/state, $SNAP_COMMON/cilium/lib: agent state and lib
   dirs.
+- $SNAP_COMMON/policies, $SNAP_COMMON/policies-rejected: static policy and
+  quarantined files.
+- $SNAP_COMMON/installed-cni: files install-cni created, for removal.
 - /sys/fs/bpf, /run/cilium/cgroupv2: bpffs and cgroup2 mounts
   (configurable).
 - /opt/cni/bin, /etc/cni/net.d: host CNI install target.

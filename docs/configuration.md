@@ -1,19 +1,21 @@
 # Configuration
 
 Every runtime option is a snap key, set with
-`snap set cilium-snap <key>=<value>`. The configure hook renders the
+`snap set cilium-snap <key>=<value>`. The configure hook validates the
+values (a bad one is rejected with `invalid <key>: <value>`), renders the
 active value of every key into $SNAP_DATA/config.env, falling back to
-snap/local/etc/defaults.env for anything unset.
+cilium/defaults.env for anything unset, and restarts cilium-agent and
+ciliumd when the rendered file changed.
 
 ## Core keys
 
 | Key | Default | Meaning |
 |---|---|---|
+| `mode` | standalone | `standalone` (kvstore identities, ciliumd label sync) or `kubernetes` (CRD identities, CiliumNode IPAM; run `cilium-snap.setup-k8s` first). |
 | `debug` | false | Verbose agent logging. |
-| `ipam` | cluster-pool | IPAM mode. cluster-pool only needs ipv4-range. delegated-plugin also works but needs an external CNI IPAM plugin. Other upstream modes need a Kubernetes apiserver this snap does not have. |
-| `ipv4-range` | 10.20.0.0/16 | The pod CIDR this node allocates from. Chosen by hand per host, then validated against other nodes' claims at agent start (see the IPAM collision guard in architecture.md). |
-| `routing-mode` | native | Required by local-router-ipv4 below. |
-| `native-routing-cidr` | 10.20.0.0/16 | Required by native routing plus masquerade. Must cover the pod range. |
+| `ipam` | cluster-pool | IPAM mode (standalone). cluster-pool needs a per-node range, carved by ciliumd. delegated-plugin also works but needs an external CNI IPAM plugin. Other upstream modes need an apiserver. |
+| `routing-mode` | native | `native` or `tunnel`. `local-router-ipv4` is only passed in native mode. |
+| `native-routing-cidr` | (empty) | Required by native routing plus masquerade. Empty uses the cluster pod CIDR (`cilium-snap.ciliumctl ipam show --field pod-cidr`). |
 | `local-router-ipv4` | 169.254.1.1 | Required by delegated-plugin IPAM, harmless under cluster-pool. |
 | `enable-ipv4` / `enable-ipv6` | true / false | Single-stack IPv4 by default. |
 | `egress-interface` | (empty) | Interface used for masquerade. Empty auto-detects the default-route interface at every start. |
@@ -21,50 +23,119 @@ snap/local/etc/defaults.env for anything unset.
 | `cgroup-root` | /run/cilium/cgroupv2 | Where cgroup2 is mounted. |
 | `extra-args` | (empty) | Extra flags appended to the cilium-agent invocation. Shell-escaped by the configure hook. |
 
-## etcd and multi-host keys
+## IPAM and node keys
 
 | Key | Default | Meaning |
 |---|---|---|
-| `etcd-listen-url` | http://127.0.0.1:2379 | Where the agent looks for etcd. |
-| `etcd-wait-seconds` | 60 | How long the agent waits for etcd at start. |
-| `etcd-bind-address` | 127.0.0.1:2379 | The client URL setup-etcd renders into the etcd snap's config. Loopback serves only this host. Binding beyond loopback exposes an unauthenticated, plaintext etcd port, firewall it to the intended agent hosts first. Re-run `cilium-snap.setup-etcd --force` after changing this. |
-| `cluster-name` / `cluster-id` | default / 0 | Namespaces this agent's kvstore state when several agent groups share one etcd. |
-| `node-name` | host's hostname | This agent's name in the kvstore. Must be distinct per node sharing one etcd under the same cluster-name. |
+| `pod-cidr` | (empty) | Cluster pod CIDR. Read only on initial pool creation by `cilium-snap.ciliumctl ipam init` (run by `setup-etcd`); changing it later requires `cilium-snap.ciliumctl ipam init --force`. Empty takes `--cluster-cidr` from k8s-snap's `args/kube-proxy`, else 10.20.0.0/16. |
+| `service-cidr` | (empty) | Cluster service CIDR, excluded from carving. Read only by `ipam init` (requires `--force` to change after init). Empty takes `--service-cluster-ip-range` from `args/kube-apiserver` (control plane only), else none. |
+| `node-cidr-mask` | 24 | Prefix length (16-30) of the per-node block carved from the pod CIDR. Read only by `ipam init` (requires `--force` to change after init). |
+| `ipv4-range` | (empty) | Empty carves this node's block from the pool in etcd. A CIDR is an explicit override, still collision-checked against other nodes, the service CIDR and local interfaces. |
+| `node-name` | k8s-snap kubelet hostname, else lowercase hostname | This node's name in the kvstore and as claim owner. Must be distinct per node and match the Kubernetes node name. |
+| `cluster-name` / `cluster-id` | default / 0 | Namespaces this agent's kvstore state when several agent groups share one etcd. cluster-id must be 0-255; cilium rejects anything above. |
 | `enable-auto-direct-node-routes` | false | Installs direct routes between node pod CIDRs, no overlay. Only works when the agent hosts share one L2 segment. |
+| `gc-interval` | 15m | How often ciliumd garbage-collects stale identity masters and IPAM claims. A Go duration. |
+| `k8s-kubeconfig` | /etc/kubernetes/kubelet.conf | Credentials ciliumd (label sync, kubernetes mode) and, in kubernetes mode, the agent use. |
 
-## Running multiple agents against one etcd instance
+## etcd keys
 
-Isolation between agent groups sharing one etcd comes from cluster-name,
-cluster-id, distinct node-name values, and non-overlapping ipv4-range
-values.
+Cilium's etcd listens on 2479 (client) and 2480 (peer) so it never collides
+with k8s-snap's etcd on 2379/2380.
 
-On the host that will run etcd:
+| Key | Default | Meaning |
+|---|---|---|
+| `etcd-listen-url` | http://127.0.0.1:2479 | Where the agent and ciliumd look for etcd. |
+| `etcd-wait-seconds` | 60 | How long a wrapper waits for etcd to be healthy; the service exits non-zero (and is restarted) if it is not. |
+| `etcd-bind-address` | 127.0.0.1:2479 | The client URL setup-etcd renders into the etcd snap's config. Re-run `cilium-snap.setup-etcd --force` after changing this. |
+| `etcd-allowed-cidrs` | (empty) | Space/comma separated CIDRs allowed to reach a non-loopback etcd. Required whenever `etcd-bind-address` is not loopback (setup-etcd exits 1 with `refusing to bind etcd to <addr> without etcd-allowed-cidrs`). |
+
+## Pod labels (standalone mode)
+
+Without an apiserver the agent gives every CNI-created endpoint the label
+`reserved:init`, which default-denies traffic. `ciliumd run` lists the pods
+the local kubelet manages (kubelet.conf, field selector `spec.nodeName`),
+derives the labels Cilium would assign (app labels, service account,
+`io.kubernetes.pod.namespace`, `io.cilium.k8s.policy.cluster`, and the
+`kubernetes.io/metadata.name` namespace label; kubelet credentials cannot
+read other namespace labels or named ports) and patches them onto the
+matching endpoints. Endpoints that match no pod are left alone. Without a
+kubelet.conf the service idles.
+
+## Policy
+
+Standalone mode loads static policy from `$SNAP_COMMON/policies`
+(`--static-cnp-path`). Use `cilium-snap.ciliumctl policy`:
 
 ```bash
-# Binding beyond loopback exposes an unauthenticated etcd port.
-# Restrict it to the agent hosts first, e.g.:
-#   sudo iptables -A INPUT -p tcp --dport 2379 -s <agent-host-cidr> -j ACCEPT
-#   sudo iptables -A INPUT -p tcp --dport 2379 -j DROP
-sudo snap set cilium-snap etcd-bind-address=0.0.0.0:2379 enable-auto-direct-node-routes=true node-name=host-a ipv4-range=10.20.1.0/24
+sudo cilium-snap.ciliumctl policy validate policy.yaml
+sudo cilium-snap.ciliumctl policy install policy.yaml   # validates, then atomic rename
+sudo cilium-snap.ciliumctl policy list
+sudo cilium-snap.ciliumctl policy remove policy      # by name
+```
+
+A file dropped into the directory by hand that fails validation is moved to
+`$SNAP_COMMON/policies-rejected/` before the agent starts (an invalid file
+would crash-loop it). Policy is not distributed: install it on every node.
+In kubernetes mode, policy comes from CiliumNetworkPolicy objects via
+`kubectl`.
+
+## Garbage collection
+
+Every `gc-interval`, one `ciliumd` (the winner of an etcd try-lock) removes:
+
+- in standalone mode: kvstore identity masters
+  (`cilium/state/identities/v1/id/<n>`) with no slave key, and IPAM claims
+  whose node has no kvstore node record;
+- in kubernetes mode: IPAM claims whose node has no CiliumNode, and
+  orphaned CiliumNodes with no Node object.
+
+An entry is deleted only when it is a candidate in two consecutive rounds
+with an unchanged version. `cilium-snap.ciliumctl gc --once` runs a single round under
+the same lock; two invocations delete. CiliumIdentity CRD objects are not
+collected (kubernetes mode leaks them when pods churn; there is no operator).
+
+## Running on several nodes
+
+Isolation between agent groups sharing one etcd comes from cluster-name,
+cluster-id and distinct node-name values. Per-node pod blocks come from the
+carver; nothing needs to be set by hand.
+
+On the host that serves etcd:
+
+```bash
+sudo snap set cilium-snap etcd-bind-address=<etcd-host-ip>:2479 \
+  etcd-listen-url=http://<etcd-host-ip>:2479 etcd-allowed-cidrs=<other-node-cidr>
 sudo cilium-snap.setup-etcd --force
 ```
 
-On every other host, point at that etcd with a distinct name and range:
+setup-etcd then maintains the `CILIUM-SNAP-ETCD` iptables chain (loopback and
+the allowed CIDRs accepted, everything else dropped on ports 2479/2480); the
+agent wrapper reapplies it at every start and the remove hook deletes it.
+
+On every other host:
 
 ```bash
-sudo snap set cilium-snap etcd-listen-url=http://<etcd-host-ip>:2379 node-name=host-b ipv4-range=10.20.2.0/24 enable-auto-direct-node-routes=true
+sudo snap set cilium-snap etcd-listen-url=http://<etcd-host-ip>:2479
 ```
 
-auto-direct-node-routes assumes the agent hosts share one L2 segment. If
-hosts are separated by an L3 boundary, leave it off and distribute pod
-CIDRs another way, static routes, a BGP daemon, or an encapsulating
-routing mode.
-
-The agent wrapper claims the configured range in etcd before starting,
-guarded by a distributed lock, and refuses to start on overlap with
-another node's claim. A clean `snap remove` releases the claim. A host
-that disappears without that step leaves the claim reserved until an
-operator removes it by hand. See the IPAM collision guard section of
-architecture.md for the full mechanism.
+Ensure `cilium-snap.ciliumctl ipam show --field node-cidr` reports a distinct
+block on every node. A claim for a node that disappears is garbage-collected
+after its kvstore node record expires (15 minutes) plus two GC rounds;
+`cilium-snap.ciliumctl ipam release --node <name>` frees it immediately.
 
 All nodes sharing one etcd instance must use the same cluster-name.
+
+With the default `routing-mode=native`, cross-node pod traffic requires routes
+to peer pod CIDRs: set `enable-auto-direct-node-routes=true` on every node if
+they share an L2 segment, use `routing-mode=tunnel`, or configure external /
+BGP routes.
+
+## Security posture
+
+- etcd is plaintext HTTP without authentication; the iptables allow-list is
+  its only protection, and IPv6 is not covered.
+- In kubernetes mode every node's kubelet identity (group `system:nodes`)
+  gets cluster-wide read access to pods, namespaces, services, and nodes,
+  and cluster-wide write access to CiliumNodes, CiliumIdentities and
+  CiliumEndpoints through `cilium/manifests/rbac.yaml`.
+- There is no credential rotation or revocation.

@@ -1,0 +1,92 @@
+#!/bin/bash -eu
+# cilium-agent, configured for standalone (no-apiserver) or kubernetes operation.
+
+# shellcheck disable=SC1091
+. "$SNAP/cilium/lib.sh"
+cilium::common::setup_env
+
+# PATH comes from snapcraft.yaml's top-level `environment:` block (snapd
+# injects it via `snap run`, not the unit's `Environment=`).
+
+STATE_DIR="$SNAP_COMMON/cilium/state"
+LIB_DIR="$SNAP_COMMON/cilium/lib"
+POLICIES_DIR="$SNAP_COMMON/policies"
+mkdir -p "$STATE_DIR" "$LIB_DIR" "$POLICIES_DIR" /var/run/cilium
+
+cilium::util::mounts
+cilium::util::stage_datapath "$LIB_DIR"
+# k8s-snap removal wipes /opt/cni/bin; restore cilium-cni on every start.
+cilium::cni::ensure_binary
+cilium::etcd::firewall
+
+# etcd is a separate snap with no systemd ordering guarantee. It holds the
+# IPAM claims in both modes and the identities in standalone mode.
+cilium::util::wait_etcd
+
+# nodename.go init() reads K8S_NODE_NAME unconditionally, independent of
+# --enable-k8s; ciliumd resolves it the same way for every component.
+K8S_NODE_NAME="$("$SNAP/bin/ciliumd" node-name)"
+export K8S_NODE_NAME
+
+# Per-node pod CIDR from the etcd pool (explicit IPV4_RANGE is collision-checked).
+claim_args=()
+[ -z "$IPV4_RANGE" ] || claim_args=(--range "$IPV4_RANGE")
+IPV4_RANGE_EFFECTIVE="$("$SNAP/bin/ciliumd" ipam claim "${claim_args[@]}")"
+NATIVE_ROUTING_CIDR="${NATIVE_ROUTING_CIDR:-$("$SNAP/bin/ciliumd" ipam show --field pod-cidr)}"
+
+# Masquerade with IPAM != cluster-pool/kubernetes and no egress interface
+# panics (iptables.go:457-460); auto-detected from the default route.
+[ -n "$EGRESS_INTERFACE" ] || EGRESS_INTERFACE="$(cilium::util::default_interface)" || true
+
+# native routing + IPv4 masquerade requires an explicit CIDR
+# (config.go:2944-2969). IPv6 stays off: enabling it needs its own
+# native-routing-cidr and local-router-ipv6 (config.go:2971-3001).
+set -- \
+  --enable-ipv4="$ENABLE_IPV4" \
+  --enable-ipv6="$ENABLE_IPV6" \
+  --routing-mode="$ROUTING_MODE" \
+  --ipv4-native-routing-cidr="$NATIVE_ROUTING_CIDR" \
+  --enable-endpoint-health-checking=false \
+  --enable-envoy-config=false \
+  --bpf-root="$BPF_ROOT" \
+  --cgroup-root="$CGROUP_ROOT" \
+  --state-dir="$STATE_DIR" \
+  --lib-dir="$LIB_DIR" \
+  --debug="$DEBUG" \
+  --cluster-name="$CLUSTER_NAME" \
+  --cluster-id="$CLUSTER_ID" \
+  --auto-direct-node-routes="$ENABLE_AUTO_DIRECT_NODE_ROUTES"
+
+# A local router address requires native/hybrid routing (config.go:1963).
+[ "$ROUTING_MODE" != native ] || set -- "$@" --local-router-ipv4="$LOCAL_ROUTER_IPV4"
+[ -z "$EGRESS_INTERFACE" ] || set -- "$@" --egress-masquerade-interfaces="$EGRESS_INTERFACE"
+
+if [ "$MODE" = kubernetes ]; then
+  # CRD identities, and the CiliumNode podCIDRs that ciliumd fills from the claim.
+  set -- "$@" \
+    --enable-k8s=true \
+    --k8s-kubeconfig-path="$K8S_KUBECONFIG" \
+    --identity-allocation-mode=crd \
+    --ipam=cluster-pool \
+    --ipv4-range=auto
+else
+  # --kvstore=etcd is mandatory: unset silently switches identity allocation
+  # to "crd" (config.go:2799-2808), which needs an apiserver.
+  # --ipam=cluster-pool only needs --ipv4-range; crd/eni/azure/alibabacloud/
+  # multi-pool need a CiliumNode. delegated-plugin works but requires
+  # health-checking=false and envoy-config=false (config.go:2993-3015).
+  # Quarantine first: an invalid file in the policy directory crash-loops the agent.
+  "$SNAP/bin/ciliumd" policy quarantine
+  ETCD_ADDRESS="$(cilium::util::url_hostport "$ETCD_ENDPOINT")"
+  set -- "$@" \
+    --enable-k8s=false \
+    --kvstore=etcd \
+    --kvstore-opt "etcd.address=${ETCD_ADDRESS}" \
+    --identity-allocation-mode=kvstore \
+    --ipam="$IPAM" \
+    --ipv4-range="$IPV4_RANGE_EFFECTIVE" \
+    --static-cnp-path="$POLICIES_DIR"
+fi
+
+# shellcheck disable=SC2086
+exec "$SNAP/usr/bin/cilium-agent" "$@" $EXTRA_ARGS

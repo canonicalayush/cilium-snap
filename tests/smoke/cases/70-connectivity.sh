@@ -52,12 +52,12 @@ test_cni_add_allocates_from_pod_cidr() {
 
   local ip range
   ip="$(attach_namespace "$SMOKE_NS_A" "app=smoke-a")" || fail "could not attach $SMOKE_NS_A"
-  range="$(snap_config IPV4_RANGE)"
+  range="$(node_cidr)"
   info "allocated $ip"
 
-  # Belongs to the configured /16 pod range.
-  ip_in_cidr "$ip" "$range" || fail "allocated IP $ip is outside the pod CIDR $range"
-  log "ok: allocated IP is inside the pod CIDR ($range)"
+  # Belongs to this node's claimed pod block.
+  ip_in_cidr "$ip" "$range" || fail "allocated IP $ip is outside the node pod CIDR $range"
+  log "ok: allocated IP is inside the node pod CIDR ($range)"
 
   # The namespace really got the address and the cilium gateway route.
   local ns_addr ns_route

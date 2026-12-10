@@ -9,11 +9,16 @@ SNAP_COMMON="/var/snap/${SNAP_NAME}/common"
 SNAP_DATA_DIR="/var/snap/${SNAP_NAME}/current"
 
 CILIUM_DBG="${SNAP_NAME}.cilium-dbg"
+# cilium-snap's etcd listens on 2479 so it never collides with k8s-snap's etcd.
+# Exported (not passed as flags) because $ETCDCTL is used as a bare command word.
+export ETCDCTL_ENDPOINTS="${ETCDCTL_ENDPOINTS:-127.0.0.1:2479}"
 ETCDCTL="etcd.etcdctl"
+CILIUMCTL="${SNAP_NAME}.ciliumctl"
 HUBBLE="${SNAP_NAME}.hubble"
 INSTALL_CNI="${SNAP_NAME}.install-cni"
 
 AGENT_SERVICE="${SNAP_NAME}.cilium-agent"
+CILIUMD_SERVICE="${SNAP_NAME}.ciliumd"
 ETCD_SERVICE="etcd.etcd"
 
 # Namespaces and container ids created by the connectivity case. Tracked here
@@ -27,11 +32,21 @@ snap_config() {
   if [ -f "${SNAP_DATA_DIR}/config.env" ]; then
     value="$(grep -E "^${key}=" "${SNAP_DATA_DIR}/config.env" | tail -1 | cut -d= -f2-)"
   fi
-  if [ -z "$value" ] && [ -f "/snap/${SNAP_NAME}/current/etc/defaults.env" ]; then
-    value="$(grep -E "^${key}=" "/snap/${SNAP_NAME}/current/etc/defaults.env" | tail -1 | cut -d= -f2-)"
+  if [ -z "$value" ] && [ -f "/snap/${SNAP_NAME}/current/cilium/defaults.env" ]; then
+    value="$(grep -E "^${key}=" "/snap/${SNAP_NAME}/current/cilium/defaults.env" | tail -1 | cut -d= -f2-)"
   fi
   # The configure hook writes %q-quoted values; strip the shell quoting.
   printf '%s' "$value" | sed -E "s/^'(.*)'$/\1/"
+}
+
+# node_cidr -- this node's pod CIDR, as claimed in etcd.
+node_cidr() {
+  "$CILIUMCTL" ipam show --field node-cidr
+}
+
+# cluster_pod_cidr -- the pool every node's block is carved from.
+cluster_pod_cidr() {
+  "$CILIUMCTL" ipam show --field pod-cidr
 }
 
 cilium_status_json() {

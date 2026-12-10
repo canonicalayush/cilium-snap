@@ -7,7 +7,7 @@ One file per concern, run in filename order. `run.sh` sources each file and runs
 - `10-packaging.sh`: Packaging and bundled binaries.
 - `20-services.sh`: Daemon units, ordering, state directories, logs.
 - `30-etcd.sh`: External kvstore health, persistence and Cilium node state.
-- `40-agent.sh`: Standalone agent configuration and controller health.
+- `40-agent.sh`: Standalone agent configuration, IPAM claims/carving and controller health.
 - `50-datapath.sh`: Mounts, pinned BPF maps, runtime datapath compilation and attachment.
 - `60-cni.sh`: `install-cni` output and the CNI plugin handshake.
 - `70-connectivity.sh`: Real traffic through CNI-attached network namespaces.

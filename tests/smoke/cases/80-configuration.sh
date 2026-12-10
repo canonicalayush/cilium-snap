@@ -21,8 +21,9 @@ test_config_env_rendered() {
   assert_file "$CONFIG_ENV" "configure hook rendered config.env"
 
   local key
-  for key in ETCD_LISTEN_URL IPAM ROUTING_MODE NATIVE_ROUTING_CIDR IPV4_RANGE \
-             BPF_ROOT CGROUP_ROOT DEBUG EXTRA_ARGS; do
+  for key in MODE ETCD_LISTEN_URL ETCD_ALLOWED_CIDRS IPAM ROUTING_MODE POD_CIDR \
+             SERVICE_CIDR NODE_CIDR_MASK NATIVE_ROUTING_CIDR IPV4_RANGE GC_INTERVAL \
+             K8S_KUBECONFIG BPF_ROOT CGROUP_ROOT DEBUG EXTRA_ARGS; do
     grep -qE "^${key}=" "$CONFIG_ENV" || fail "config.env is missing key ${key}"
   done
   log "ok: config.env carries every key the wrappers source"
@@ -129,7 +130,7 @@ test_rapid_setting_changes_do_not_wedge_the_agent() {
 test_defaults_env_is_the_fallback() {
   # Every key the hook reads must have a shipped default, otherwise an unset
   # option renders as an empty value and the agent gets a bare flag.
-  local defaults="/snap/${SNAP_NAME}/current/etc/defaults.env"
+  local defaults="/snap/${SNAP_NAME}/current/cilium/defaults.env"
   assert_file "$defaults" "shipped defaults.env"
 
   local key

@@ -1,0 +1,35 @@
+#!/bin/bash -eu
+# One-shot, run once on a control plane: registers the Cilium CRDs (the job the
+# cilium-operator does in a Helm install) and grants every node's kubelet
+# identity (group system:nodes) the access the agent and ciliumd need.
+#
+#   sudo cilium-snap.setup-k8s
+#   sudo cilium-snap.setup-k8s --rbac-only
+#   sudo cilium-snap.setup-k8s --kubeconfig /path/to/admin.conf
+
+# shellcheck disable=SC1091
+. "$SNAP/cilium/lib.sh"
+cilium::common::setup_env
+
+KUBECONFIG_PATH=/etc/kubernetes/admin.conf
+RBAC_ONLY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --kubeconfig) KUBECONFIG_PATH="${2:?--kubeconfig needs a path}"; shift 2 ;;
+    --rbac-only) RBAC_ONLY=1; shift ;;
+    *) echo "usage: setup-k8s [--kubeconfig <path>] [--rbac-only]" >&2; exit 1 ;;
+  esac
+done
+
+MANIFESTS="$SNAP/cilium/manifests"
+
+if [ "$RBAC_ONLY" -ne 1 ]; then
+  # Server-side: the CNP CRD exceeds the client-side last-applied annotation limit.
+  cilium::k8s::kubectl "$KUBECONFIG_PATH" apply --server-side --force-conflicts -f "$MANIFESTS/crds/"
+  for crd in "$MANIFESTS"/crds/*.yaml; do
+    cilium::k8s::kubectl "$KUBECONFIG_PATH" wait --for=condition=Established --timeout=60s \
+      "crd/$(basename "$crd" .yaml).cilium.io"
+  done
+fi
+
+cilium::k8s::kubectl "$KUBECONFIG_PATH" apply -f "$MANIFESTS/rbac.yaml"

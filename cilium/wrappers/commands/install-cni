@@ -1,0 +1,12 @@
+#!/bin/bash -eu
+# Installs the Cilium CNI plugin and config onto the host.
+#
+# In Kubernetes the install-cni-binaries init container does this
+# (install/kubernetes/cilium/templates/cilium-agent/daemonset.yaml:804) and
+# the agent writes the conflist itself. Here neither exists, so it is done here.
+
+# shellcheck disable=SC1091
+. "$SNAP/cilium/lib.sh"
+cilium::common::setup_env
+
+cilium::cni::install

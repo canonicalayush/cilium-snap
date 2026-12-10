@@ -19,6 +19,12 @@ description: |
   kvstore to be the separately-installed `etcd` snap, configured via
   `cilium-snap.setup-etcd` (see README.md).
 
+  The bundled `ciliumd` helper replaces the cilium-operator duties that matter
+  without an operator: per-node pod CIDRs carved from a pool in etcd, pod
+  labels synced from the kubelet, garbage collection and static policy
+  validation. `mode=kubernetes` switches the agent to CRD identities against a
+  k8s-snap apiserver (`cilium-snap.setup-k8s` registers the CRDs and RBAC).
+
   The snap also ships clang and the eBPF C sources, because cilium-agent
   compiles datapath templates at runtime rather than only loading prebuilt
   ELFs.
@@ -122,35 +128,58 @@ parts:
       - libatomic1
       - bpftool
       - rsync
-      # etcdctl, used only by bin/cilium-ipam-reserve to CAS-claim this
-      # node's --ipv4-range in etcd and detect collisions with other
-      # nodes sharing the same kvstore -- not the etcd server itself,
-      # that's the separate `etcd` snap (see README.md).
+      # etcdctl, used by cilium::util::wait_etcd to wait for the kvstore --
+      # not the etcd server itself, that's the separate `etcd` snap (see
+      # README.md).
       - etcd-client
     build-attributes: [enable-patchelf]
     stage:
       - -usr/share
       - -etc/bash_completion.d
 
-  wrappers:
-    plugin: dump
-    source: snap/local
-    # snap/local/**/AGENTS.md are repo-internal docs for coding agents, not
-    # runtime payload.
-    stage:
-      - -AGENTS.md
-      - -bin/AGENTS.md
-      - -etc/AGENTS.md
+  cilium-scripts:
+    # Wrapper scripts, shared lib.sh, defaults and the k8s mode manifests,
+    # installed as $SNAP/cilium.
+    plugin: nil
+    source: cilium
+    override-build: |
+      mkdir -p "$CRAFT_PART_INSTALL/cilium"
+      cp --archive --link --no-dereference . "$CRAFT_PART_INSTALL/cilium"
+      # AGENTS.md files are repo-internal docs for coding agents, not payload.
+      find "$CRAFT_PART_INSTALL/cilium" -name AGENTS.md -delete
+
+  ciliumd:
+    # Go helper: IPAM carver, label sync, GC, policy validation, k8s mode loop.
+    after: [build-deps]
+    plugin: nil
+    source: ciliumd
+    override-build: |
+      mkdir -p "$CRAFT_PART_INSTALL/bin"
+      go build -trimpath -ldflags "-s -w" -o "$CRAFT_PART_INSTALL/bin/ciliumd" ./cmd/ciliumd
 
 apps:
   cilium-agent:
-    command: bin/cilium-agent-wrapper
+    command: cilium/wrappers/services/cilium-agent
     daemon: simple
     install-mode: enable
     restart-condition: on-failure
     # systemd permits 5 starts/10s; without this delay a bad flag burns that
     # budget before `snap set` can recover the agent.
     restart-delay: 5s
+
+  # Standalone: patches pod labels into agent endpoints (kubelet pod list) and
+  # garbage-collects kvstore state. Kubernetes: fills CiliumNode podCIDRs.
+  ciliumd:
+    command: cilium/wrappers/services/ciliumd
+    daemon: simple
+    install-mode: enable
+    restart-condition: on-failure
+    restart-delay: 5s
+    after: [cilium-agent]
+
+  # ciliumd CLI: ipam, gc, policy, node-name.
+  ciliumctl:
+    command: cilium/wrappers/commands/ciliumctl
 
   # `cilium-dbg` is the in-container debug CLI; upstream symlinks it to
   # `cilium`, but that name is left free here to avoid colliding with the
@@ -165,10 +194,15 @@ apps:
   # install-cni-binaries init container does in the DaemonSet
   # (install/kubernetes/cilium/templates/cilium-agent/daemonset.yaml:804).
   install-cni:
-    command: bin/install-cni
+    command: cilium/wrappers/commands/install-cni
 
   # One-shot: writes /var/snap/etcd/common/etcd.conf.yml for the external
   # `etcd` snap and starts it. Only needs to run on the host serving etcd,
   # not on every agent host.
   setup-etcd:
-    command: bin/setup-etcd
+    command: cilium/wrappers/commands/setup-etcd
+
+  # One-shot, run once on a control plane: applies the Cilium CRDs and the RBAC
+  # that lets every node's kubelet identity run the agent (kubernetes mode).
+  setup-k8s:
+    command: cilium/wrappers/commands/setup-k8s
