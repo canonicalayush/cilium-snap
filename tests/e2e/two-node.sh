@@ -73,11 +73,14 @@ agent_ok() { [ "$("$@" cilium-snap.cilium-dbg status -o json | jq -r .cilium.sta
 # podcidr_is <node> <cidr>: the CiliumNode carries the claimed block.
 podcidr_is() { [ "$(k1 get ciliumnode "$1" -o jsonpath='{.spec.ipam.podCIDRs[0]}')" = "$2" ]; }
 
-assert_no_init_endpoints() {
+# no_init_endpoints reports whether no endpoint is still reserved:init. It is
+# polled, not asserted once: label sync clears reserved:init asynchronously
+# (event-driven with a 30s fallback tick), so a Ready pod may lag briefly.
+no_init_endpoints() {
   local exec_prefix=("$@") count
   count="$("${exec_prefix[@]}" cilium-snap.cilium-dbg endpoint list -o json |
-    jq '[.[].status.labels["security-relevant"][]? | select(. == "reserved:init")] | length')"
-  [ "$count" = 0 ] || die "$count endpoint label(s) still reserved:init on ${exec_prefix[*]}"
+    jq '[.[].status.labels["security-relevant"][]? | select(. == "reserved:init")] | length')" || return 1
+  [ "$count" = 0 ]
 }
 
 deploy_pods() {
@@ -134,8 +137,9 @@ ETCD_ALLOWED_CIDRS="${ETCD_ALLOWED_CIDRS:-$NODE2_IP/32}"
 stage "install snaps"
 for node in 1 2; do
   exec_fn="n$node"
-  # Pipe, not < redirect: some exec backends (lxc over its API) do not
-  # forward a regular-file stdin to the remote command.
+  # Pipe, not < redirect: lxc exec does not forward a regular-file stdin to
+  # the remote command, so the snap install would receive an empty file.
+  # shellcheck disable=SC2002
   cat "$SNAP_FILE" | "$exec_fn" sh -c 'cat > /tmp/cilium-snap.snap'
   "$exec_fn" snap install --dangerous --classic /tmp/cilium-snap.snap
 done
@@ -168,8 +172,8 @@ echo "ok: node 1 $CIDR1, node 2 $CIDR2 (pool $E2E_POD_CIDR)"
 stage "nodes Ready, pods labelled and running"
 k1 wait --for=condition=Ready node --all --timeout=300s
 deploy_pods
-assert_no_init_endpoints "${N1[@]}"
-assert_no_init_endpoints "${N2[@]}"
+wait_for 90 "node 1 endpoints labelled" no_init_endpoints "${N1[@]}"
+wait_for 90 "node 2 endpoints labelled" no_init_endpoints "${N2[@]}"
 ip_in_cidr "$(pod_ip e2e-a)" "$CIDR1" || die "e2e-a IP outside node 1 block $CIDR1"
 ip_in_cidr "$(pod_ip e2e-b)" "$CIDR2" || die "e2e-b IP outside node 2 block $CIDR2"
 
