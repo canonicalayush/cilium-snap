@@ -134,7 +134,9 @@ ETCD_ALLOWED_CIDRS="${ETCD_ALLOWED_CIDRS:-$NODE2_IP/32}"
 stage "install snaps"
 for node in 1 2; do
   exec_fn="n$node"
-  "$exec_fn" sh -c 'cat > /tmp/cilium-snap.snap' < "$SNAP_FILE"
+  # Pipe, not < redirect: some exec backends (lxc over its API) do not
+  # forward a regular-file stdin to the remote command.
+  cat "$SNAP_FILE" | "$exec_fn" sh -c 'cat > /tmp/cilium-snap.snap'
   "$exec_fn" snap install --dangerous --classic /tmp/cilium-snap.snap
 done
 
