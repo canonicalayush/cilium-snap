@@ -38,6 +38,23 @@ valid_cidr() {
   done
 }
 
+# valid_hostport <host:port> -- concrete host (no spaces) with port 1-65535.
+# The value lands verbatim in iptables --dport and etcd.conf.yml.
+valid_hostport() {
+  local port
+  [[ "$1" =~ ^[^[:space:]]+:[0-9]+$ ]] || return 1
+  port="${1##*:}"
+  [ "$port" -ge 1 ] && [ "$port" -le 65535 ]
+}
+
+# valid_listenurl <http://host:port> -- what etcdctl and the wrappers consume.
+valid_listenurl() {
+  local hostport
+  [[ "$1" =~ ^https?://[^[:space:]]+$ ]] || return 1
+  hostport="${1#*://}"
+  valid_hostport "$hostport"
+}
+
 # Rejects a bad `snap set` value before it can crash-loop a daemon.
 validate() {
   local key value cidr
@@ -56,6 +73,12 @@ validate() {
   value="$(get node-cidr-mask NODE_CIDR_MASK)"
   [[ "$value" =~ ^[0-9]+$ ]] || invalid node-cidr-mask "$value"
   { [ "$value" -ge 16 ] && [ "$value" -le 30 ]; } || invalid node-cidr-mask "$value"
+
+  value="$(get etcd-listen-url ETCD_LISTEN_URL)"
+  valid_listenurl "$value" || invalid etcd-listen-url "$value"
+
+  value="$(get etcd-bind-address ETCD_BIND_ADDRESS)"
+  valid_hostport "$value" || invalid etcd-bind-address "$value"
 
   value="$(get etcd-allowed-cidrs ETCD_ALLOWED_CIDRS)"
   if [ -n "$value" ]; then

@@ -148,9 +148,23 @@ cilium::remove::cni() {
   rm -f "$manifest"
 }
 
+# Checks that the etcd client and peer addresses carry numeric ports 1-65535;
+# the ports land verbatim in iptables --dport and etcd.conf.yml.
+# Example: 'cilium::etcd::validate_ports'
+cilium::etcd::validate_ports() {
+  local port
+  for port in "${ETCD_BIND_ADDRESS##*:}" "${ETCD_PEER_ADDRESS##*:}"; do
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+      echo "invalid etcd address '$ETCD_BIND_ADDRESS' / '$ETCD_PEER_ADDRESS': ports must be 1-65535" >&2
+      return 1
+    fi
+  done
+}
+
 # Refuses a non-loopback etcd bind without an allow-list.
 # Example: 'cilium::etcd::validate_bind'
 cilium::etcd::validate_bind() {
+  cilium::etcd::validate_ports || return 1
   local host="${ETCD_BIND_ADDRESS%:*}"
   case "$host" in
     127.* | localhost) return 0 ;;
@@ -199,6 +213,7 @@ cilium::etcd::firewall() {
   case "${ETCD_BIND_ADDRESS%:*}" in
     127.* | localhost) return 0 ;;
   esac
+  cilium::etcd::validate_ports || return 1
   cilium::etcd::validate_bind
 
   IFS=', ' read -r -a cidrs <<< "$ETCD_ALLOWED_CIDRS"
