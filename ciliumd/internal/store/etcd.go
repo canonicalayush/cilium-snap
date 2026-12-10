@@ -47,6 +47,17 @@ func (e *etcd) Put(ctx context.Context, key, value string) error {
 	return err
 }
 
+func (e *etcd) PutIfNotExists(ctx context.Context, key, value string) (bool, error) {
+	resp, err := e.cli.Txn(ctx).
+		If(clientv3.Compare(clientv3.ModRevision(key), "=", 0)).
+		Then(clientv3.OpPut(key, value)).
+		Commit()
+	if err != nil {
+		return false, err
+	}
+	return resp.Succeeded, nil
+}
+
 func (e *etcd) Delete(ctx context.Context, key string) error {
 	_, err := e.cli.Delete(ctx, key)
 	return err

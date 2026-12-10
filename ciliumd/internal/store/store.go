@@ -17,6 +17,9 @@ type Store interface {
 	// Get returns the value and modification revision of key.
 	Get(ctx context.Context, key string) (value string, modRev int64, found bool, err error)
 	Put(ctx context.Context, key, value string) error
+	// PutIfNotExists creates key with value only if key does not exist yet,
+	// reporting whether it did.
+	PutIfNotExists(ctx context.Context, key, value string) (created bool, err error)
 	Delete(ctx context.Context, key string) error
 	// DeleteIfRev deletes key only if its modification revision is rev.
 	DeleteIfRev(ctx context.Context, key string, rev int64) (deleted bool, err error)

@@ -38,6 +38,17 @@ func (f *Fake) Put(_ context.Context, key, value string) error {
 	return nil
 }
 
+func (f *Fake) PutIfNotExists(_ context.Context, key, value string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.data[key]; ok {
+		return false, nil
+	}
+	f.rev++
+	f.data[key] = KV{Key: key, Value: value, ModRev: f.rev}
+	return true, nil
+}
+
 func (f *Fake) Delete(_ context.Context, key string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

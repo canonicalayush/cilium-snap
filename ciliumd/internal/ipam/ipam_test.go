@@ -290,3 +290,57 @@ func TestInitValidation(t *testing.T) {
 		})
 	}
 }
+
+// raceStore injects a conflicting claim into the second claim listing, which
+// is the post-write confirm re-check in Claim: it simulates a node that carved
+// the same block after the mutex lease expired mid-claim.
+type raceStore struct {
+	store.Store
+	lists int
+}
+
+func (r *raceStore) List(ctx context.Context, prefix string) ([]store.KV, error) {
+	kvs, err := r.Store.List(ctx, prefix)
+	if err != nil || prefix != ClaimPrefix {
+		return kvs, err
+	}
+	r.lists++
+	if r.lists == 2 {
+		if err := r.Store.Put(ctx, ClaimPrefix+"racer", "10.20.0.0/24"); err != nil {
+			return nil, err
+		}
+		kvs, err = r.Store.List(ctx, prefix)
+	}
+	return kvs, err
+}
+
+func TestClaimLockLossDropsConflictingClaim(t *testing.T) {
+	ctx := context.Background()
+	s := store.NewFake()
+	initPool(t, s)
+
+	if _, err := Claim(ctx, &raceStore{Store: s}, "me", "", nil); err == nil {
+		t.Fatal("expected error for a block carved concurrently by another node")
+	}
+	if _, _, found, _ := s.Get(ctx, ClaimPrefix+"me"); found {
+		t.Fatal("conflicting claim kept in etcd")
+	}
+	if _, _, found, _ := s.Get(ctx, ClaimPrefix+"racer"); !found {
+		t.Fatal("the racing node's claim was deleted")
+	}
+}
+
+func TestInitRaceKeepsWinner(t *testing.T) {
+	ctx := context.Background()
+	s := store.NewFake()
+	cfg, err := Init(ctx, s, t.TempDir(), InitOptions{PodCIDR: "10.20.0.0/16", NodeCIDRMask: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A second Init after the config exists (same values, discovered again)
+	// must keep the stored configuration untouched.
+	again, err := Init(ctx, s, t.TempDir(), InitOptions{PodCIDR: "10.20.0.0/16", NodeCIDRMask: 24})
+	if err != nil || again != cfg {
+		t.Fatalf("raced Init = %+v, %v; want %+v", again, err, cfg)
+	}
+}

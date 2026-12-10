@@ -94,7 +94,19 @@ func Init(ctx context.Context, s store.Store, k8sSnapArgsDir string, o InitOptio
 	if err != nil {
 		return PoolConfig{}, err
 	}
-	return cfg, s.Put(ctx, ConfigKey, string(data))
+	if o.Force {
+		return cfg, s.Put(ctx, ConfigKey, string(data))
+	}
+	created, err := s.PutIfNotExists(ctx, ConfigKey, string(data))
+	if err != nil {
+		return PoolConfig{}, err
+	}
+	if !created {
+		// The lock lease can expire mid-Init (e.g. an etcd restart); use the
+		// configuration that won the race instead of overwriting it.
+		return loadConfig(ctx, s)
+	}
+	return cfg, nil
 }
 
 // normalise validates cfg and returns it with canonical CIDR strings.
@@ -220,6 +232,25 @@ func Claim(ctx context.Context, s store.Store, node, override string, localPrefi
 	}
 	key := ClaimPrefix + node
 
+	// confirm re-checks that no other node claimed an overlapping prefix in
+	// the meantime: the mutex lease can expire mid-claim (e.g. while etcd is
+	// restarted), letting a second node carve the same block. A claim that
+	// lost such a race is dropped rather than kept as a duplicate CIDR.
+	confirm := func(p netip.Prefix) error {
+		allNow, err := claims(ctx, s)
+		if err != nil {
+			return err
+		}
+		delete(allNow, node)
+		if reason := conflict(p, allNow, svc, localPrefixes); reason != "" {
+			if derr := s.Delete(ctx, key); derr != nil {
+				return errors.Join(fmt.Errorf("claim %s %s", p, reason), derr)
+			}
+			return fmt.Errorf("claim %s %s (claim dropped; fix the conflict and retry)", p, reason)
+		}
+		return nil
+	}
+
 	if override != "" {
 		p, err := parseIPv4CIDR("range", override)
 		if err != nil {
@@ -230,6 +261,9 @@ func Claim(ctx context.Context, s store.Store, node, override string, localPrefi
 		}
 		// Always write to bump ModRev and invalidate any pending GC mark.
 		if err := s.Put(ctx, key, p.String()); err != nil {
+			return "", err
+		}
+		if err := confirm(p); err != nil {
 			return "", err
 		}
 		return p.String(), nil
@@ -251,11 +285,15 @@ func Claim(ctx context.Context, s store.Store, node, override string, localPrefi
 		if reason != "" {
 			return "", fmt.Errorf("claim %s for node %s is invalid (%s): run cilium-snap.ciliumctl ipam release --node %s", v, node, reason, node)
 		}
-		// Refresh the key so a restarting node bumps ModRev and fences pending GC.
-		if err := s.Put(ctx, key, p.Masked().String()); err != nil {
+		masked := p.Masked()
+		if err := confirm(masked); err != nil {
 			return "", err
 		}
-		return p.Masked().String(), nil
+		// Refresh the key so a restarting node bumps ModRev and fences pending GC.
+		if err := s.Put(ctx, key, masked.String()); err != nil {
+			return "", err
+		}
+		return masked.String(), nil
 	}
 
 	used := make([]netip.Prefix, 0, len(others)+len(localPrefixes)+1)
@@ -271,6 +309,9 @@ func Claim(ctx context.Context, s store.Store, node, override string, localPrefi
 		return "", err
 	}
 	if err := s.Put(ctx, key, p.String()); err != nil {
+		return "", err
+	}
+	if err := confirm(p); err != nil {
 		return "", err
 	}
 	return p.String(), nil
