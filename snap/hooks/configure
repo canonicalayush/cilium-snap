@@ -97,6 +97,11 @@ validate() {
     invalid gc-interval "$value"
   fi
 
+  # Cilium rejects cluster-id above 255 at agent startup.
+  value="$(get cluster-id CLUSTER_ID)"
+  [[ "$value" =~ ^[0-9]+$ ]] || invalid cluster-id "$value"
+  { [ "$value" -ge 0 ] && [ "$value" -le 255 ]; } || invalid cluster-id "$value"
+
   value="$(get k8s-kubeconfig K8S_KUBECONFIG)"
   [[ "$value" == /* ]] || invalid k8s-kubeconfig "$value"
 }

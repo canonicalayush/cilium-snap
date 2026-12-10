@@ -32,6 +32,7 @@ func TestInvalid(t *testing.T) {
 		{"GC_INTERVAL": "soon"},
 		{"GC_INTERVAL": "0s"},
 		{"CLUSTER_ID": "abc"},
+		{"CLUSTER_ID": "256"},
 	} {
 		env["K8S_SNAP_ARGS_DIR"] = os.TempDir()
 		if _, err := fromLookup(lookup(env), hostname); err == nil {

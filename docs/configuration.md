@@ -32,7 +32,7 @@ ciliumd when the rendered file changed.
 | `node-cidr-mask` | 24 | Prefix length (16-30) of the per-node block carved from the pod CIDR. Read only by `ipam init` (requires `--force` to change after init). |
 | `ipv4-range` | (empty) | Empty carves this node's block from the pool in etcd. A CIDR is an explicit override, still collision-checked against other nodes, the service CIDR and local interfaces. |
 | `node-name` | k8s-snap kubelet hostname, else lowercase hostname | This node's name in the kvstore and as claim owner. Must be distinct per node and match the Kubernetes node name. |
-| `cluster-name` / `cluster-id` | default / 0 | Namespaces this agent's kvstore state when several agent groups share one etcd. |
+| `cluster-name` / `cluster-id` | default / 0 | Namespaces this agent's kvstore state when several agent groups share one etcd. cluster-id must be 0-255; cilium rejects anything above. |
 | `enable-auto-direct-node-routes` | false | Installs direct routes between node pod CIDRs, no overlay. Only works when the agent hosts share one L2 segment. |
 | `gc-interval` | 15m | How often ciliumd garbage-collects stale identity masters and IPAM claims. A Go duration. |
 | `k8s-kubeconfig` | /etc/kubernetes/kubelet.conf | Credentials ciliumd (label sync, kubernetes mode) and, in kubernetes mode, the agent use. |
