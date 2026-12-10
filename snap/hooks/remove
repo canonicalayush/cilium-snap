@@ -11,11 +11,25 @@ cilium::common::setup_env
 timeout 10 "$SNAP/bin/ciliumd" ipam release || true
 cilium::remove::cni
 
-# Only tear down the etcd firewall if etcd is confirmed inactive or not
-# installed; unknown service state keeps the rules to avoid exposing etcd.
-etcd_state="$(snap services etcd 2>/dev/null | awk 'NR==2 {print $3}')"
-if [ "$etcd_state" = "inactive" ] || { [ -z "$etcd_state" ] && [ ! -e /snap/etcd/current ]; }; then
+# install-cni always wrote the conflist under a fixed name, but only this
+# revision records files in the manifest (an install refreshed from an older
+# revision has none): remove it by name. Same for the cilium-cni binary when
+# it is identical to the shipped one. The reference plugins are left alone
+# without a manifest because k8s-snap ships the same files and they cannot
+# be attributed.
+rm -f "${CNI_CONF_DIR:-/etc/cni/net.d}/05-cilium.conflist"
+if [ ! -f "$SNAP_COMMON/installed-cni" ] &&
+  cmp -s "$SNAP/opt/cni/bin/cilium-cni" "${CNI_BIN_DIR:-/opt/cni/bin}/cilium-cni"; then
+  rm -f "${CNI_BIN_DIR:-/opt/cni/bin}/cilium-cni"
+fi
+
+# Only tear down the etcd firewall if etcd is confirmed not running now and
+# not coming back (a merely stopped etcd has startup=enabled and would
+# rebind its unauthenticated listener unprotected); unknown service state
+# keeps the rules to avoid exposing etcd.
+etcd_row="$(snap services etcd 2>/dev/null | awk 'NR==2 {print $2, $3}')"
+if [ "$etcd_row" = "disabled inactive" ] || { [ -z "$etcd_row" ] && [ ! -e /snap/etcd/current ]; }; then
   cilium::remove::firewall
 else
-  echo "warning: keeping CILIUM-SNAP-ETCD firewall rules because etcd state is ${etcd_state:-unknown}" >&2
+  echo "warning: keeping CILIUM-SNAP-ETCD firewall rules because etcd is ${etcd_row:-not installed} (startup current)" >&2
 fi
