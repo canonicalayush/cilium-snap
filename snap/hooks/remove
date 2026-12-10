@@ -11,12 +11,11 @@ cilium::common::setup_env
 timeout 10 "$SNAP/bin/ciliumd" ipam release || true
 cilium::remove::cni
 
-# Only tear down the etcd firewall if the etcd snap is confirmed inactive;
-# keeping the rules while etcd is running avoids exposing an unauthenticated
-# non-loopback listener even if etcd.conf.yml was edited without restarting etcd.
-if snap services etcd 2>/dev/null | awk 'NR==2 {exit ($3=="inactive" ? 0 : 1)}' ||
-   ! snap list etcd >/dev/null 2>&1; then
+# Only tear down the etcd firewall if etcd is confirmed inactive or not
+# installed; unknown service state keeps the rules to avoid exposing etcd.
+etcd_state="$(snap services etcd 2>/dev/null | awk 'NR==2 {print $3}')"
+if [ "$etcd_state" = "inactive" ] || { [ -z "$etcd_state" ] && [ ! -e /snap/etcd/current ]; }; then
   cilium::remove::firewall
 else
-  echo "warning: keeping CILIUM-SNAP-ETCD firewall rules because etcd is still active" >&2
+  echo "warning: keeping CILIUM-SNAP-ETCD firewall rules because etcd state is ${etcd_state:-unknown}" >&2
 fi
