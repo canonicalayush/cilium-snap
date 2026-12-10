@@ -233,6 +233,27 @@ func TestCiliumIdentityKind(t *testing.T) {
 		}
 	})
 
+	t.Run("identity referenced after the scan is not deleted", func(t *testing.T) {
+		c, dyn := newCluster([]runtime.Object{newIdentity("7", "u7")})
+		k := c.ciliumIdentityKind()
+		got, err := k.Candidates(ctx)
+		if err != nil || got["7"] != "u7" {
+			t.Fatalf("candidates = %v, err %v", got, err)
+		}
+		// A pod's CiliumEndpoint appears after the round-two scan and before
+		// the delete: the re-check inside Delete must skip it.
+		eps := dyn.Resource(ciliumEndpointsGVR).Namespace("default")
+		if _, err := eps.Create(ctx, newEndpoint("ep", 7), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if deleted, err := k.Delete(ctx, "7", "u7"); err != nil || deleted {
+			t.Fatalf("Delete = %v, %v; want skipped", deleted, err)
+		}
+		if !identity(t, c, "7") {
+			t.Fatal("identity referenced after the scan was deleted")
+		}
+	})
+
 	t.Run("re-created identity is not deleted across rounds", func(t *testing.T) {
 		c, dyn := newCluster([]runtime.Object{newIdentity("7", "u-old")})
 		k := c.ciliumIdentityKind()

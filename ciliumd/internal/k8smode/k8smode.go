@@ -191,11 +191,26 @@ func (c *Cluster) ciliumNodeKind() gc.Kind {
 
 // ciliumIdentityKind collects CiliumIdentities that no CiliumEndpoint
 // references. The agent names identities after their numeric ID, which is
-// what CiliumEndpoint's status.identity.id carries. The token is the identity
-// UID, so an identity re-created in between is not deleted; an endpoint that
-// starts using an identity mid-round makes the delete fail on the apiserver
-// side at worst, and the agent re-creates the identity when it needs it.
+// what CiliumEndpoint's status.identity.id carries. The token is the
+// identity UID, so an identity re-created in between is not deleted. Delete
+// re-checks the references first: a pod can start using the identity after
+// the scan (the same race the upstream operator has; Kubernetes has no
+// reference-preconditioned delete), and the agent re-creates identity CRs it
+// still allocates, but not deleting at all is cheaper.
 func (c *Cluster) ciliumIdentityKind() gc.Kind {
+	identityReferences := func(ctx context.Context) (map[string]bool, error) {
+		eps, err := c.ciliumEndpoints.List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("list CiliumEndpoints: %w", err)
+		}
+		referenced := map[string]bool{}
+		for _, ep := range eps.Items {
+			if id, _, _ := unstructured.NestedInt64(ep.Object, "status", "identity", "id"); id != 0 {
+				referenced[strconv.FormatInt(id, 10)] = true
+			}
+		}
+		return referenced, nil
+	}
 	return gc.Kind{
 		Name: "ciliumidentity",
 		Candidates: func(ctx context.Context) (map[string]string, error) {
@@ -203,15 +218,9 @@ func (c *Cluster) ciliumIdentityKind() gc.Kind {
 			if err != nil {
 				return nil, err
 			}
-			eps, err := c.ciliumEndpoints.List(ctx, metav1.ListOptions{})
+			referenced, err := identityReferences(ctx)
 			if err != nil {
 				return nil, err
-			}
-			referenced := map[string]bool{}
-			for _, ep := range eps.Items {
-				if id, _, _ := unstructured.NestedInt64(ep.Object, "status", "identity", "id"); id != 0 {
-					referenced[strconv.FormatInt(id, 10)] = true
-				}
 			}
 			candidates := map[string]string{}
 			for _, id := range ids.Items {
@@ -222,8 +231,15 @@ func (c *Cluster) ciliumIdentityKind() gc.Kind {
 			return candidates, nil
 		},
 		Delete: func(ctx context.Context, name, uid string) (bool, error) {
+			referenced, err := identityReferences(ctx)
+			if err != nil {
+				return false, err
+			}
+			if referenced[name] {
+				return false, nil
+			}
 			precondition := types.UID(uid)
-			err := c.ciliumIdentities.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &precondition}})
+			err = c.ciliumIdentities.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &precondition}})
 			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 				return false, nil
 			}
