@@ -37,7 +37,7 @@ rules:
     verbs: [get, update, patch]
   - apiGroups: [cilium.io]
     resources: [ciliumidentities]
-    verbs: [get, list, watch, create, update]
+    verbs: [get, list, watch, create, update, delete]
   - apiGroups: [cilium.io]
     resources: [ciliumendpoints]
     verbs: [get, list, watch, create, delete, patch]

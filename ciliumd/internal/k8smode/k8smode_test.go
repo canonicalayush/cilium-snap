@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -16,6 +17,7 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 
+	"github.com/canonical/cilium-snap/ciliumd/internal/gc"
 	"github.com/canonical/cilium-snap/ciliumd/internal/ipam"
 	"github.com/canonical/cilium-snap/ciliumd/internal/store"
 )
@@ -40,12 +42,21 @@ func ciliumNode(name, uid string, podCIDRs ...string) *unstructured.Unstructured
 
 func newCluster(cilium []runtime.Object, nodes ...string) (*Cluster, *dynamicfake.FakeDynamicClient) {
 	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{ciliumNodesGVR: "CiliumNodeList"}, cilium...)
+		map[schema.GroupVersionResource]string{
+			ciliumNodesGVR:      "CiliumNodeList",
+			ciliumIdentitiesGVR: "CiliumIdentityList",
+			ciliumEndpointsGVR:  "CiliumEndpointList",
+		}, cilium...)
 	var objs []runtime.Object
 	for _, n := range nodes {
 		objs = append(objs, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: n}})
 	}
-	return &Cluster{ciliumNodes: dyn.Resource(ciliumNodesGVR), nodes: kubefake.NewSimpleClientset(objs...)}, dyn
+	return &Cluster{
+		ciliumNodes:      dyn.Resource(ciliumNodesGVR),
+		ciliumIdentities: dyn.Resource(ciliumIdentitiesGVR),
+		ciliumEndpoints:  dyn.Resource(ciliumEndpointsGVR),
+		nodes:            kubefake.NewSimpleClientset(objs...),
+	}, dyn
 }
 
 func patchCount(dyn *dynamicfake.FakeDynamicClient) int {
@@ -156,4 +167,98 @@ func TestClaimLivenessIsCiliumNodeExistence(t *testing.T) {
 	if err != nil || !slices.Equal(slices.Collect(maps.Keys(got)), []string{ipam.ClaimPrefix + "n2"}) {
 		t.Fatalf("candidates = %v, err %v", got, err)
 	}
+}
+
+func TestCiliumIdentityKind(t *testing.T) {
+	newIdentity := func(name, uid string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cilium.io/v2",
+			"kind":       "CiliumIdentity",
+			"metadata":   map[string]any{"name": name, "uid": uid},
+		}}
+	}
+	newEndpoint := func(name string, identityID int64) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cilium.io/v2",
+			"kind":       "CiliumEndpoint",
+			"metadata":   map[string]any{"name": name, "namespace": "default"},
+			"status":     map[string]any{"identity": map[string]any{"id": identityID}},
+		}}
+	}
+	identity := func(t *testing.T, c *Cluster, name string) bool {
+		t.Helper()
+		_, err := c.ciliumIdentities.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return false
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return true
+	}
+
+	t.Run("unreferenced identity is a candidate and is deleted in round two", func(t *testing.T) {
+		c, _ := newCluster([]runtime.Object{newIdentity("7", "u7"), newIdentity("8", "u8")})
+		k := c.ciliumIdentityKind()
+		del := func(key, token string) (bool, error) { return k.Delete(ctx, key, token) }
+		marks := store.NewFake()
+		got, err := k.Candidates(ctx)
+		if err != nil || !slices.Equal(slices.Sorted(maps.Keys(got)), []string{"7", "8"}) {
+			t.Fatalf("candidates = %v, err %v", got, err)
+		}
+		if deleted, err := gc.Sweep(ctx, marks, k.Name, got, 0, del); err != nil || len(deleted) != 0 {
+			t.Fatalf("round one = %v, %v; want no deletes", deleted, err)
+		}
+		got, err = k.Candidates(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deleted, err := gc.Sweep(ctx, marks, k.Name, got, 0, del)
+		if err != nil || !slices.Equal(deleted, []string{"7", "8"}) {
+			t.Fatalf("round two = %v, %v", deleted, err)
+		}
+		if identity(t, c, "7") {
+			t.Fatal("unreferenced CiliumIdentity survived GC")
+		}
+	})
+
+	t.Run("identity referenced by a CiliumEndpoint is not garbage", func(t *testing.T) {
+		c, _ := newCluster([]runtime.Object{newIdentity("7", "u7"), newEndpoint("ep", 7)})
+		got, err := c.ciliumIdentityKind().Candidates(ctx)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("candidates = %v, err %v; want none", got, err)
+		}
+		if !identity(t, c, "7") {
+			t.Fatal("referenced CiliumIdentity vanished")
+		}
+	})
+
+	t.Run("re-created identity is not deleted across rounds", func(t *testing.T) {
+		c, dyn := newCluster([]runtime.Object{newIdentity("7", "u-old")})
+		k := c.ciliumIdentityKind()
+		del := func(key, token string) (bool, error) { return k.Delete(ctx, key, token) }
+		marks := store.NewFake()
+		got, err := k.Candidates(ctx)
+		if err != nil || got["7"] != "u-old" {
+			t.Fatalf("candidates = %v, err %v", got, err)
+		}
+		if deleted, err := gc.Sweep(ctx, marks, k.Name, got, 0, del); err != nil || len(deleted) != 0 {
+			t.Fatalf("round one = %v, %v; want only a mark", deleted, err)
+		}
+		// The agent re-creates the identity between rounds with a new UID.
+		_ = c.ciliumIdentities.Delete(ctx, "7", metav1.DeleteOptions{})
+		if err := dyn.Tracker().Add(newIdentity("7", "u-new")); err != nil {
+			t.Fatal(err)
+		}
+		got, err = k.Candidates(ctx)
+		if err != nil || got["7"] != "u-new" {
+			t.Fatalf("candidates = %v, err %v", got, err)
+		}
+		if deleted, err := gc.Sweep(ctx, marks, k.Name, got, 0, del); err != nil || len(deleted) != 0 {
+			t.Fatalf("round two = %v, %v; want the UID change to re-mark, not delete", deleted, err)
+		}
+		if !identity(t, c, "7") {
+			t.Fatal("re-created CiliumIdentity deleted after UID change")
+		}
+	})
 }

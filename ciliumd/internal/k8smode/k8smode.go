@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -30,10 +31,17 @@ const pollInterval = 5 * time.Second
 
 var ciliumNodesGVR = schema.GroupVersionResource{Group: "cilium.io", Version: "v2", Resource: "ciliumnodes"}
 
+var (
+	ciliumIdentitiesGVR = schema.GroupVersionResource{Group: "cilium.io", Version: "v2", Resource: "ciliumidentities"}
+	ciliumEndpointsGVR  = schema.GroupVersionResource{Group: "cilium.io", Version: "v2", Resource: "ciliumendpoints"}
+)
+
 // Cluster is the Kubernetes API access ciliumd needs in Kubernetes mode.
 type Cluster struct {
-	ciliumNodes dynamic.ResourceInterface
-	nodes       kubernetes.Interface
+	ciliumNodes      dynamic.ResourceInterface
+	ciliumIdentities dynamic.ResourceInterface
+	ciliumEndpoints  dynamic.ResourceInterface
+	nodes            kubernetes.Interface
 }
 
 // NewCluster returns a Cluster for the API server at cfg.
@@ -46,7 +54,12 @@ func NewCluster(cfg *rest.Config) (*Cluster, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Cluster{ciliumNodes: dyn.Resource(ciliumNodesGVR), nodes: core}, nil
+	return &Cluster{
+		ciliumNodes:      dyn.Resource(ciliumNodesGVR),
+		ciliumIdentities: dyn.Resource(ciliumIdentitiesGVR),
+		ciliumEndpoints:  dyn.Resource(ciliumEndpointsGVR),
+		nodes:            core,
+	}, nil
 }
 
 // podCIDRsPatch is the JSON merge patch that sets the pod CIDR of a CiliumNode.
@@ -122,8 +135,9 @@ func Run(ctx context.Context, log *slog.Logger, cfg config.Config, s store.Store
 }
 
 // GCKinds returns the garbage collection kinds of Kubernetes mode: IPAM claims
-// of nodes without a CiliumNode (never ownNode's), and CiliumNodes without a
-// Node. ctx bounds the API calls of the returned kinds' liveness checks.
+// of nodes without a CiliumNode (never ownNode's), CiliumNodes without a Node,
+// and CiliumIdentities referenced by no CiliumEndpoint. ctx bounds the API
+// calls of the returned kinds' liveness checks.
 func (c *Cluster) GCKinds(ctx context.Context, s store.Store, ownNode string) []gc.Kind {
 	live := func(node string) (bool, error) {
 		_, err := c.ciliumNodes.Get(ctx, node, metav1.GetOptions{})
@@ -132,7 +146,7 @@ func (c *Cluster) GCKinds(ctx context.Context, s store.Store, ownNode string) []
 		}
 		return err == nil, err
 	}
-	return []gc.Kind{gc.ClaimKind(s, ownNode, live), c.ciliumNodeKind()}
+	return []gc.Kind{gc.ClaimKind(s, ownNode, live), c.ciliumNodeKind(), c.ciliumIdentityKind()}
 }
 
 // ciliumNodeKind collects CiliumNodes whose Node is gone. The token is the
@@ -169,6 +183,52 @@ func (c *Cluster) ciliumNodeKind() gc.Kind {
 			}
 			if err != nil {
 				return false, fmt.Errorf("delete CiliumNode %s: %w", name, err)
+			}
+			return true, nil
+		},
+	}
+}
+
+// ciliumIdentityKind collects CiliumIdentities that no CiliumEndpoint
+// references. The agent names identities after their numeric ID, which is
+// what CiliumEndpoint's status.identity.id carries. The token is the identity
+// UID, so an identity re-created in between is not deleted; an endpoint that
+// starts using an identity mid-round makes the delete fail on the apiserver
+// side at worst, and the agent re-creates the identity when it needs it.
+func (c *Cluster) ciliumIdentityKind() gc.Kind {
+	return gc.Kind{
+		Name: "ciliumidentity",
+		Candidates: func(ctx context.Context) (map[string]string, error) {
+			ids, err := c.ciliumIdentities.List(ctx, metav1.ListOptions{})
+			if err != nil {
+				return nil, err
+			}
+			eps, err := c.ciliumEndpoints.List(ctx, metav1.ListOptions{})
+			if err != nil {
+				return nil, err
+			}
+			referenced := map[string]bool{}
+			for _, ep := range eps.Items {
+				if id, _, _ := unstructured.NestedInt64(ep.Object, "status", "identity", "id"); id != 0 {
+					referenced[strconv.FormatInt(id, 10)] = true
+				}
+			}
+			candidates := map[string]string{}
+			for _, id := range ids.Items {
+				if !referenced[id.GetName()] {
+					candidates[id.GetName()] = string(id.GetUID())
+				}
+			}
+			return candidates, nil
+		},
+		Delete: func(ctx context.Context, name, uid string) (bool, error) {
+			precondition := types.UID(uid)
+			err := c.ciliumIdentities.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &precondition}})
+			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+				return false, nil
+			}
+			if err != nil {
+				return false, fmt.Errorf("delete CiliumIdentity %s: %w", name, err)
 			}
 			return true, nil
 		},
