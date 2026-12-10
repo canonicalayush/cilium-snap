@@ -20,11 +20,24 @@ func NewEtcd(endpoint string) (Store, error) {
 	cli, err := clientv3.New(clientv3.Config{
 		Endpoints:   []string{endpoint},
 		DialTimeout: 5 * time.Second,
+		// clientv3 dials lazily: without this a long-lived daemon client
+		// never notices a silently dropped connection until the next RPC.
+		DialKeepAliveTime:    30 * time.Second,
+		DialKeepAliveTimeout: 10 * time.Second,
+		PermitWithoutStream:  true,
 		// Errors are returned to the caller; the client's own retry warnings
 		// would only interleave JSON with the CLI output.
 		Logger: zap.NewNop(),
 	})
 	if err != nil {
+		return nil, fmt.Errorf("connect to etcd %s: %w", endpoint, err)
+	}
+	// The dial is non-blocking, so verify the server is actually reachable
+	// now: callers get a connect error here, not at the first KV operation.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := cli.Status(ctx, endpoint); err != nil {
+		_ = cli.Close()
 		return nil, fmt.Errorf("connect to etcd %s: %w", endpoint, err)
 	}
 	return &etcd{cli: cli}, nil
