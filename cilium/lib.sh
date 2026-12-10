@@ -151,6 +151,7 @@ cilium::remove::cni() {
 # Refuses a non-loopback etcd bind without an allow-list.
 # Example: 'cilium::etcd::validate_bind'
 cilium::etcd::validate_bind() {
+  local host="${ETCD_BIND_ADDRESS%:*}"
   case "$host" in
     127.* | localhost) return 0 ;;
     '*' | 0.0.0.0 | *:*)
