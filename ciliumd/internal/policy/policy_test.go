@@ -162,12 +162,16 @@ func TestQuarantine(t *testing.T) {
 	write(t, filepath.Join(dir, "wrong-kind.yaml"), "kind: Pod\n")
 	write(t, filepath.Join(dir, "notes.txt"), "not a policy")
 	write(t, filepath.Join(dir, "Bad_Name.yaml"), "kind: [unclosed") // ignored by the agent by name
+	// Unreadable: the agent Fatals on it as much as on unparsable YAML.
+	if err := os.Symlink(filepath.Join(dir, "missing-target"), filepath.Join(dir, "dangling.yaml")); err != nil {
+		t.Fatal(err)
+	}
 
 	moved, err := Quarantine(discard, dir, rejected, "default")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(moved, []string{"broken.yaml", "wrong-kind.yaml"}) {
+	if !slices.Equal(moved, []string{"broken.yaml", "dangling.yaml", "wrong-kind.yaml"}) {
 		t.Fatalf("moved = %v", moved)
 	}
 	var left []string
@@ -179,7 +183,8 @@ func TestQuarantine(t *testing.T) {
 		t.Fatalf("left in policies dir: %v", left)
 	}
 	for _, n := range moved {
-		if _, err := os.Stat(filepath.Join(rejected, n)); err != nil {
+		// Lstat: a moved dangling symlink has no target to follow.
+		if _, err := os.Lstat(filepath.Join(rejected, n)); err != nil {
 			t.Errorf("%s not in rejected dir: %v", n, err)
 		}
 	}

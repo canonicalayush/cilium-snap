@@ -74,7 +74,10 @@ func Install(logger *slog.Logger, dir, clusterName, src string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, "."+name+".*.tmp")
+	// The temp name must not end in .yaml (the agent would load it) and must
+	// not embed the policy name: DNS-1123 names reach 253 chars and would
+	// overflow NAME_MAX with a suffix attached.
+	f, err := os.CreateTemp(dir, ".tmp.*")
 	if err != nil {
 		return err
 	}
@@ -85,6 +88,13 @@ func Install(logger *slog.Logger, dir, clusterName, src string) error {
 		return err
 	}
 	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	// The rename must not outrun the data: a crash after it would leave the
+	// agent a truncated policy file to Fatal on.
+	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
 		return err
@@ -133,6 +143,9 @@ func Quarantine(logger *slog.Logger, dir, rejectedDir, clusterName string) (move
 	if err != nil {
 		return nil, err
 	}
+	if err := os.MkdirAll(rejectedDir, 0o755); err != nil {
+		return nil, err
+	}
 	var errs []error
 	for _, name := range names {
 		if fileNameError(name) != nil {
@@ -141,15 +154,19 @@ func Quarantine(logger *slog.Logger, dir, rejectedDir, clusterName string) (move
 		path := filepath.Join(dir, name)
 		data, err := os.ReadFile(path)
 		if err != nil {
-			errs = append(errs, err)
+			// The agent Fatals on any name-valid .yaml it cannot read, so an
+			// unreadable file (broken symlink, bad permissions) is quarantined
+			// like an unparsable one.
+			if rerr := os.Rename(path, filepath.Join(rejectedDir, name)); rerr != nil {
+				errs = append(errs, err)
+				continue
+			}
+			logger.Error("rejected unreadable policy file", "file", path, "moved-to", rejectedDir, "error", err)
+			moved = append(moved, name)
 			continue
 		}
 		verr := Validate(logger, clusterName, name, data)
 		if verr == nil {
-			continue
-		}
-		if err := os.MkdirAll(rejectedDir, 0o755); err != nil {
-			errs = append(errs, err)
 			continue
 		}
 		if err := os.Rename(path, filepath.Join(rejectedDir, name)); err != nil {
