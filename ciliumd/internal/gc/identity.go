@@ -151,11 +151,12 @@ func ClaimKind(s store.Store, ownNode string, k8sLive func(node string) (bool, e
 			if err != nil {
 				return false, err
 			}
-			unlock, err := s.Lock(ctx, ipam.LockName, lockTTL)
+			lockCtx, unlock, err := s.Lock(ctx, ipam.LockName, lockTTL)
 			if err != nil {
 				return false, err
 			}
 			defer unlock()
+			ctx = lockCtx
 			live, err := nodeLive(ctx, s, strings.TrimPrefix(key, ipam.ClaimPrefix), k8sLive)
 			if err != nil || live {
 				return false, err

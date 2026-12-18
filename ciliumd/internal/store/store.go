@@ -25,9 +25,9 @@ type Store interface {
 	DeleteIfRev(ctx context.Context, key string, rev int64) (deleted bool, err error)
 	// List returns all keys with the given prefix, sorted by key.
 	List(ctx context.Context, prefix string) ([]KV, error)
-	// Lock blocks until the named mutex is held. The mutex is released by
-	// unlock or when ttl elapses without the process being alive.
-	Lock(ctx context.Context, name string, ttl time.Duration) (unlock func(), err error)
+	// Lock blocks until the named mutex is held. lockCtx is cancelled if the
+	// underlying lease expires before unlock is called.
+	Lock(ctx context.Context, name string, ttl time.Duration) (lockCtx context.Context, unlock func(), err error)
 	// TryLock acquires the named mutex without blocking; ok is false if it is held.
-	TryLock(ctx context.Context, name string, ttl time.Duration) (unlock func(), ok bool, err error)
+	TryLock(ctx context.Context, name string, ttl time.Duration) (lockCtx context.Context, unlock func(), ok bool, err error)
 }

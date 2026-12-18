@@ -103,7 +103,7 @@ func Sweep(ctx context.Context, s store.Store, kind string, candidates map[strin
 // Once runs one GC round for all kinds under the cluster-wide GC lock. It does
 // nothing if another node holds the lock.
 func Once(ctx context.Context, log *slog.Logger, s store.Store, minAge time.Duration, kinds []Kind) error {
-	unlock, ok, err := s.TryLock(ctx, GCLockName, lockTTL)
+	lockCtx, unlock, ok, err := s.TryLock(ctx, GCLockName, lockTTL)
 	if err != nil {
 		return err
 	}
@@ -112,6 +112,7 @@ func Once(ctx context.Context, log *slog.Logger, s store.Store, minAge time.Dura
 		return nil
 	}
 	defer unlock()
+	ctx = lockCtx
 
 	var errs []error
 	for _, k := range kinds {
@@ -135,21 +136,24 @@ func Once(ctx context.Context, log *slog.Logger, s store.Store, minAge time.Dura
 
 // Run runs a GC round every interval until ctx is done. kinds is evaluated for
 // each round; a failing round is logged and retried at the next tick.
-func Run(ctx context.Context, log *slog.Logger, s store.Store, interval time.Duration, kinds func() ([]Kind, error)) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+func Run(ctx context.Context, log *slog.Logger, s store.Store, interval time.Duration, kinds func(context.Context) ([]Kind, error)) {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
-		ks, err := kinds()
+		roundCtx, cancel := context.WithTimeout(ctx, lockTTL)
+		ks, err := kinds(roundCtx)
 		if err == nil {
-			err = Once(ctx, log, s, interval, ks)
+			err = Once(roundCtx, log, s, interval, ks)
 		}
+		cancel()
 		if err != nil {
 			log.Error("garbage collection failed", "error", err)
 		}
+		timer.Reset(interval)
 	}
 }

@@ -27,17 +27,19 @@ func (a *app) runCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if a.cfg.Mode != config.ModeKubernetes {
+				if err := labelsfilter.ParseLabelPrefixCfg(a.log, nil, nil, ""); err != nil {
+					return err
+				}
+			}
 			g, ctx := errgroup.WithContext(cmd.Context())
 			g.Go(func() error {
-				gc.Run(ctx, a.log, s, a.cfg.GCInterval, a.gcKinds(ctx, s))
+				gc.Run(ctx, a.log, s, a.cfg.GCInterval, a.gcKinds(s))
 				return nil
 			})
 			if a.cfg.Mode == config.ModeKubernetes {
 				g.Go(func() error { return k8smode.Run(ctx, a.log, a.cfg, s, a.cfg.NodeName) })
 			} else {
-				if err := labelsfilter.ParseLabelPrefixCfg(a.log, nil, nil, ""); err != nil {
-					return err
-				}
 				g.Go(func() error { return labelsync.Run(ctx, a.log, a.cfg, agentapi.NewUnix(agentapi.DefaultSocket)) })
 			}
 			return g.Wait()
@@ -57,12 +59,12 @@ func (a *app) gcCmd() *cobra.Command {
 				return err
 			}
 			if !once {
-				gc.Run(cmd.Context(), a.log, s, a.cfg.GCInterval, a.gcKinds(cmd.Context(), s))
+				gc.Run(cmd.Context(), a.log, s, a.cfg.GCInterval, a.gcKinds(s))
 				return nil
 			}
 			ctx, cancel := context.WithTimeout(cmd.Context(), cliTimeout)
 			defer cancel()
-			ks, err := a.gcKinds(ctx, s)()
+			ks, err := a.gcKinds(s)(ctx)
 			if err != nil {
 				return err
 			}
@@ -75,8 +77,8 @@ func (a *app) gcCmd() *cobra.Command {
 
 // gcKinds returns the garbage collection kinds of the configured mode. The
 // Kubernetes kinds need the API server, so they are built per round.
-func (a *app) gcKinds(ctx context.Context, s store.Store) func() ([]gc.Kind, error) {
-	return func() ([]gc.Kind, error) {
+func (a *app) gcKinds(s store.Store) func(context.Context) ([]gc.Kind, error) {
+	return func(ctx context.Context) ([]gc.Kind, error) {
 		if a.cfg.Mode != config.ModeKubernetes {
 			return []gc.Kind{gc.IdentityKind(s, a.cfg.ClusterID), gc.ClaimKind(s, a.cfg.NodeName, nil)}, nil
 		}

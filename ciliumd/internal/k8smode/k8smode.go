@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"strconv"
+	"net/netip"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -31,17 +31,10 @@ const pollInterval = 5 * time.Second
 
 var ciliumNodesGVR = schema.GroupVersionResource{Group: "cilium.io", Version: "v2", Resource: "ciliumnodes"}
 
-var (
-	ciliumIdentitiesGVR = schema.GroupVersionResource{Group: "cilium.io", Version: "v2", Resource: "ciliumidentities"}
-	ciliumEndpointsGVR  = schema.GroupVersionResource{Group: "cilium.io", Version: "v2", Resource: "ciliumendpoints"}
-)
-
 // Cluster is the Kubernetes API access ciliumd needs in Kubernetes mode.
 type Cluster struct {
-	ciliumNodes      dynamic.ResourceInterface
-	ciliumIdentities dynamic.ResourceInterface
-	ciliumEndpoints  dynamic.ResourceInterface
-	nodes            kubernetes.Interface
+	ciliumNodes dynamic.ResourceInterface
+	nodes       kubernetes.Interface
 }
 
 // NewCluster returns a Cluster for the API server at cfg.
@@ -55,10 +48,8 @@ func NewCluster(cfg *rest.Config) (*Cluster, error) {
 		return nil, err
 	}
 	return &Cluster{
-		ciliumNodes:      dyn.Resource(ciliumNodesGVR),
-		ciliumIdentities: dyn.Resource(ciliumIdentitiesGVR),
-		ciliumEndpoints:  dyn.Resource(ciliumEndpointsGVR),
-		nodes:            core,
+		ciliumNodes: dyn.Resource(ciliumNodesGVR),
+		nodes:       core,
 	}, nil
 }
 
@@ -70,9 +61,9 @@ func podCIDRsPatch(cidr string) ([]byte, error) {
 }
 
 // ensurePodCIDR sets spec.ipam.podCIDRs of the CiliumNode of node to the
-// result of claim, or returns an error if the CiliumNode already has a
-// different pod CIDR.
-func (c *Cluster) ensurePodCIDR(ctx context.Context, log *slog.Logger, node string, claim func() (string, error)) error {
+// result of claim when empty, or verifies an existing pod CIDR via verify
+// without mutating etcd.
+func (c *Cluster) ensurePodCIDR(ctx context.Context, log *slog.Logger, node string, verify func(existing string) error, claim func() (string, error)) error {
 	obj, err := c.ciliumNodes.Get(ctx, node, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil // the agent has not registered yet
@@ -80,15 +71,12 @@ func (c *Cluster) ensurePodCIDR(ctx context.Context, log *slog.Logger, node stri
 	if err != nil {
 		return err
 	}
+	if cidrs, _, _ := unstructured.NestedStringSlice(obj.Object, "spec", "ipam", "podCIDRs"); len(cidrs) > 0 {
+		return verify(cidrs[0])
+	}
 	cidr, err := claim()
 	if err != nil {
 		return err
-	}
-	if cidrs, _, _ := unstructured.NestedStringSlice(obj.Object, "spec", "ipam", "podCIDRs"); len(cidrs) > 0 {
-		if cidrs[0] != cidr {
-			return fmt.Errorf("CiliumNode %s has podCIDR %s but etcd claim is %s; release/delete CiliumNode or restore ipv4-range", node, cidrs[0], cidr)
-		}
-		return nil
 	}
 	patch, err := podCIDRsPatch(cidr)
 	if err != nil {
@@ -112,6 +100,9 @@ func Run(ctx context.Context, log *slog.Logger, cfg config.Config, s store.Store
 	if err != nil {
 		return err
 	}
+	verify := func(existing string) error {
+		return verifyExistingPodCIDR(ctx, s, node, cfg.IPv4Range, existing)
+	}
 	claim := func() (string, error) {
 		local, err := ipam.LocalPrefixes()
 		if err != nil {
@@ -123,7 +114,7 @@ func Run(ctx context.Context, log *slog.Logger, cfg config.Config, s store.Store
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	for {
-		if err := c.ensurePodCIDR(ctx, log, node, claim); err != nil && ctx.Err() == nil {
+		if err := c.ensurePodCIDR(ctx, log, node, verify, claim); err != nil && ctx.Err() == nil {
 			log.Error("cannot set CiliumNode pod CIDR", "node", node, "error", err)
 		}
 		select {
@@ -134,10 +125,30 @@ func Run(ctx context.Context, log *slog.Logger, cfg config.Config, s store.Store
 	}
 }
 
+func verifyExistingPodCIDR(ctx context.Context, s store.Store, node, override, existing string) error {
+	if override != "" {
+		want, err := netip.ParsePrefix(override)
+		if err != nil || !want.Addr().Is4() {
+			return fmt.Errorf("invalid ipv4-range %q", override)
+		}
+		if existing != want.Masked().String() {
+			return fmt.Errorf("CiliumNode %s has podCIDR %s but ipv4-range is %s; release/delete CiliumNode or restore ipv4-range", node, existing, want.Masked())
+		}
+	}
+	stored, err := ipam.Show(ctx, s, node, "node-cidr")
+	if err != nil {
+		return fmt.Errorf("CiliumNode %s has podCIDR %s but etcd claim lookup failed: %w", node, existing, err)
+	}
+	if existing != stored {
+		return fmt.Errorf("CiliumNode %s has podCIDR %s but etcd claim is %s; release/delete CiliumNode or restore ipv4-range", node, existing, stored)
+	}
+	return nil
+}
+
 // GCKinds returns the garbage collection kinds of Kubernetes mode: IPAM claims
-// of nodes without a CiliumNode (never ownNode's), CiliumNodes without a Node,
-// and CiliumIdentities referenced by no CiliumEndpoint. ctx bounds the API
-// calls of the returned kinds' liveness checks.
+// of nodes without a CiliumNode (never ownNode's) and CiliumNodes without a
+// Node. CiliumIdentity CRs are not collected here: safe deletion requires
+// Cilium's heartbeat-marking and resourceVersion coordination.
 func (c *Cluster) GCKinds(ctx context.Context, s store.Store, ownNode string) []gc.Kind {
 	live := func(node string) (bool, error) {
 		_, err := c.ciliumNodes.Get(ctx, node, metav1.GetOptions{})
@@ -146,7 +157,7 @@ func (c *Cluster) GCKinds(ctx context.Context, s store.Store, ownNode string) []
 		}
 		return err == nil, err
 	}
-	return []gc.Kind{gc.ClaimKind(s, ownNode, live), c.ciliumNodeKind(), c.ciliumIdentityKind()}
+	return []gc.Kind{gc.ClaimKind(s, ownNode, live), c.ciliumNodeKind()}
 }
 
 // ciliumNodeKind collects CiliumNodes whose Node is gone. The token is the
@@ -183,68 +194,6 @@ func (c *Cluster) ciliumNodeKind() gc.Kind {
 			}
 			if err != nil {
 				return false, fmt.Errorf("delete CiliumNode %s: %w", name, err)
-			}
-			return true, nil
-		},
-	}
-}
-
-// ciliumIdentityKind collects CiliumIdentities that no CiliumEndpoint
-// references. The agent names identities after their numeric ID, which is
-// what CiliumEndpoint's status.identity.id carries. The token is the
-// identity UID, so an identity re-created in between is not deleted. Delete
-// re-checks the references first: a pod can start using the identity after
-// the scan (the same race the upstream operator has; Kubernetes has no
-// reference-preconditioned delete), and the agent re-creates identity CRs it
-// still allocates, but not deleting at all is cheaper.
-func (c *Cluster) ciliumIdentityKind() gc.Kind {
-	identityReferences := func(ctx context.Context) (map[string]bool, error) {
-		eps, err := c.ciliumEndpoints.List(ctx, metav1.ListOptions{})
-		if err != nil {
-			return nil, fmt.Errorf("list CiliumEndpoints: %w", err)
-		}
-		referenced := map[string]bool{}
-		for _, ep := range eps.Items {
-			if id, _, _ := unstructured.NestedInt64(ep.Object, "status", "identity", "id"); id != 0 {
-				referenced[strconv.FormatInt(id, 10)] = true
-			}
-		}
-		return referenced, nil
-	}
-	return gc.Kind{
-		Name: "ciliumidentity",
-		Candidates: func(ctx context.Context) (map[string]string, error) {
-			ids, err := c.ciliumIdentities.List(ctx, metav1.ListOptions{})
-			if err != nil {
-				return nil, err
-			}
-			referenced, err := identityReferences(ctx)
-			if err != nil {
-				return nil, err
-			}
-			candidates := map[string]string{}
-			for _, id := range ids.Items {
-				if !referenced[id.GetName()] {
-					candidates[id.GetName()] = string(id.GetUID())
-				}
-			}
-			return candidates, nil
-		},
-		Delete: func(ctx context.Context, name, uid string) (bool, error) {
-			referenced, err := identityReferences(ctx)
-			if err != nil {
-				return false, err
-			}
-			if referenced[name] {
-				return false, nil
-			}
-			precondition := types.UID(uid)
-			err = c.ciliumIdentities.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &precondition}})
-			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-				return false, nil
-			}
-			if err != nil {
-				return false, fmt.Errorf("delete CiliumIdentity %s: %w", name, err)
 			}
 			return true, nil
 		},

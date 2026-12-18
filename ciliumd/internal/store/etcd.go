@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -77,6 +78,9 @@ func (e *etcd) Delete(ctx context.Context, key string) error {
 }
 
 func (e *etcd) DeleteIfRev(ctx context.Context, key string, rev int64) (bool, error) {
+	if rev <= 0 {
+		return false, nil
+	}
 	resp, err := e.cli.Txn(ctx).
 		If(clientv3.Compare(clientv3.ModRevision(key), "=", rev)).
 		Then(clientv3.OpDelete(key)).
@@ -99,36 +103,59 @@ func (e *etcd) List(ctx context.Context, prefix string) ([]KV, error) {
 	return kvs, nil
 }
 
-func (e *etcd) Lock(ctx context.Context, name string, ttl time.Duration) (func(), error) {
+func (e *etcd) Lock(ctx context.Context, name string, ttl time.Duration) (context.Context, func(), error) {
 	return e.lock(ctx, name, ttl, func(m *concurrency.Mutex) error { return m.Lock(ctx) })
 }
 
-func (e *etcd) TryLock(ctx context.Context, name string, ttl time.Duration) (func(), bool, error) {
-	unlock, err := e.lock(ctx, name, ttl, func(m *concurrency.Mutex) error { return m.TryLock(ctx) })
+func (e *etcd) TryLock(ctx context.Context, name string, ttl time.Duration) (context.Context, func(), bool, error) {
+	lockCtx, unlock, err := e.lock(ctx, name, ttl, func(m *concurrency.Mutex) error { return m.TryLock(ctx) })
 	if errors.Is(err, concurrency.ErrLocked) {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
-	return unlock, true, nil
+	return lockCtx, unlock, true, nil
 }
 
-func (e *etcd) lock(ctx context.Context, name string, ttl time.Duration, acquire func(*concurrency.Mutex) error) (func(), error) {
-	session, err := concurrency.NewSession(e.cli, concurrency.WithTTL(int(ttl.Seconds())), concurrency.WithContext(ctx))
+func (e *etcd) lock(ctx context.Context, name string, ttl time.Duration, acquire func(*concurrency.Mutex) error) (context.Context, func(), error) {
+	ttlSec := int((ttl + time.Second - 1) / time.Second)
+	if ttlSec < 1 {
+		ttlSec = 1
+	}
+	session, err := concurrency.NewSession(e.cli, concurrency.WithTTL(ttlSec), concurrency.WithContext(ctx))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	revoke := func() {
+		// session.Close uses ctx, which may already be cancelled; orphan and
+		// revoke with a fresh bounded context so the lease does not linger.
+		session.Orphan()
+		uctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = e.cli.Revoke(uctx, session.Lease())
 	}
 	m := concurrency.NewMutex(session, name)
 	if err := acquire(m); err != nil {
-		_ = session.Close()
-		return nil, err
+		revoke()
+		return nil, nil, err
 	}
-	return func() {
-		// ctx may already be cancelled; release regardless.
-		uctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = m.Unlock(uctx)
-		_ = session.Close()
+	lockCtx, cancelLock := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-session.Done():
+			cancelLock()
+		case <-lockCtx.Done():
+		}
+	}()
+	var once sync.Once
+	return lockCtx, func() {
+		once.Do(func() {
+			cancelLock()
+			uctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = m.Unlock(uctx)
+			revoke()
+		})
 	}, nil
 }

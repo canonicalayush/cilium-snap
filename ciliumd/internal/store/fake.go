@@ -95,22 +95,39 @@ func (f *Fake) slot(name string) chan struct{} {
 	return c
 }
 
-func (f *Fake) Lock(ctx context.Context, name string, _ time.Duration) (func(), error) {
+func (f *Fake) Lock(ctx context.Context, name string, _ time.Duration) (context.Context, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	c := f.slot(name)
 	select {
 	case c <- struct{}{}:
-		return func() { <-c }, nil
+		lockCtx, cancel := context.WithCancel(ctx)
+		var once sync.Once
+		return lockCtx, func() {
+			once.Do(func() {
+				cancel()
+				<-c
+			})
+		}, nil
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
 }
 
-func (f *Fake) TryLock(_ context.Context, name string, _ time.Duration) (func(), bool, error) {
+func (f *Fake) TryLock(ctx context.Context, name string, _ time.Duration) (context.Context, func(), bool, error) {
 	c := f.slot(name)
 	select {
 	case c <- struct{}{}:
-		return func() { <-c }, true, nil
+		lockCtx, cancel := context.WithCancel(ctx)
+		var once sync.Once
+		return lockCtx, func() {
+			once.Do(func() {
+				cancel()
+				<-c
+			})
+		}, true, nil
 	default:
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 }

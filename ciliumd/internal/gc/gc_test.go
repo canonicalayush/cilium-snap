@@ -234,7 +234,7 @@ func TestClaimGC(t *testing.T) {
 
 func TestOnceSkipsWhenLocked(t *testing.T) {
 	s := store.NewFake()
-	unlock, ok, err := s.TryLock(ctx, GCLockName, lockTTL)
+	_, unlock, ok, err := s.TryLock(ctx, GCLockName, lockTTL)
 	if !ok || err != nil {
 		t.Fatal(ok, err)
 	}

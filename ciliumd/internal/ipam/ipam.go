@@ -54,11 +54,12 @@ type InitOptions struct {
 // Pod and service CIDR come from o, then the k8s snap arguments in
 // k8sSnapArgsDir, then the fallback pod base 10.20.0.0/16 without a service CIDR.
 func Init(ctx context.Context, s store.Store, k8sSnapArgsDir string, o InitOptions) (PoolConfig, error) {
-	unlock, err := s.Lock(ctx, LockName, lockTTL)
+	lockCtx, unlock, err := s.Lock(ctx, LockName, lockTTL)
 	if err != nil {
 		return PoolConfig{}, err
 	}
 	defer unlock()
+	ctx = lockCtx
 
 	if !o.Force {
 		if cfg, err := loadConfig(ctx, s); err == nil {
@@ -200,11 +201,12 @@ func conflict(p netip.Prefix, others map[string]netip.Prefix, svc netip.Prefix, 
 // first free block of the pool is carved. localPrefixes are the prefixes of the
 // interfaces of the calling host.
 func Claim(ctx context.Context, s store.Store, node, override string, localPrefixes []netip.Prefix) (string, error) {
-	unlock, err := s.Lock(ctx, LockName, lockTTL)
+	lockCtx, unlock, err := s.Lock(ctx, LockName, lockTTL)
 	if err != nil {
 		return "", err
 	}
 	defer unlock()
+	ctx = lockCtx
 
 	cfg, err := loadConfig(ctx, s)
 	if err != nil {
@@ -286,11 +288,12 @@ func Claim(ctx context.Context, s store.Store, node, override string, localPrefi
 			return "", fmt.Errorf("claim %s for node %s is invalid (%s): run cilium-snap.ciliumctl ipam release --node %s", v, node, reason, node)
 		}
 		masked := p.Masked()
-		if err := confirm(masked); err != nil {
+		// Refresh the key first so a restarting node bumps ModRev and fences
+		// pending GC before confirm linearizes the claim.
+		if err := s.Put(ctx, key, masked.String()); err != nil {
 			return "", err
 		}
-		// Refresh the key so a restarting node bumps ModRev and fences pending GC.
-		if err := s.Put(ctx, key, masked.String()); err != nil {
+		if err := confirm(masked); err != nil {
 			return "", err
 		}
 		return masked.String(), nil
@@ -319,11 +322,12 @@ func Claim(ctx context.Context, s store.Store, node, override string, localPrefi
 
 // Release deletes the claim of node and the node's registrations in the kvstore.
 func Release(ctx context.Context, s store.Store, node string) error {
-	unlock, err := s.Lock(ctx, LockName, lockTTL)
+	lockCtx, unlock, err := s.Lock(ctx, LockName, lockTTL)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	ctx = lockCtx
 
 	if err := s.Delete(ctx, ClaimPrefix+node); err != nil {
 		return err
@@ -424,7 +428,10 @@ func LocalPrefixes() ([]netip.Prefix, error) {
 			if !ok || !ip.Unmap().Is4() {
 				continue
 			}
-			ones, _ := ipn.Mask.Size()
+			ones, bits := ipn.Mask.Size()
+			if bits != 32 {
+				continue
+			}
 			out = append(out, netip.PrefixFrom(ip.Unmap(), ones).Masked())
 		}
 	}
