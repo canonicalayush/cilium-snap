@@ -129,6 +129,7 @@ func TestClaimOverride(t *testing.T) {
 		{"other node", "10.20.5.128/25", nil, "overlaps node n1: 10.20.5.0/24"},
 		{"service", "10.152.183.0/25", nil, "overlaps service CIDR"},
 		{"local interface", "10.20.9.0/24", pfxs("10.20.9.0/24"), "overlaps local interface 10.20.9.0/24"},
+		{"outside pool", "192.168.0.0/24", nil, "outside pod CIDR 10.20.0.0/16"},
 		{"invalid", "nonsense", nil, "invalid range"},
 	}
 	for _, tt := range tests {
@@ -149,6 +150,9 @@ func TestClaimOverride(t *testing.T) {
 	}
 	if got, err := Claim(ctx, s, "n1", "10.20.6.0/24", nil); err != nil || got != "10.20.6.0/24" {
 		t.Fatalf("change = %q, %v", got, err)
+	}
+	if _, err := Claim(ctx, s, "n1", "10.20.0.0/15", nil); err == nil || !strings.Contains(err.Error(), "outside pod CIDR 10.20.0.0/16") {
+		t.Fatalf("broader than pool = %v, want outside pod CIDR error", err)
 	}
 }
 
@@ -261,6 +265,15 @@ func TestInitSourcePrecedence(t *testing.T) {
 		forced, err := Init(ctx, s, args, InitOptions{Force: true, PodCIDR: "172.16.0.0/12"})
 		if err != nil || forced.PodCIDR != "172.16.0.0/12" {
 			t.Fatalf("forced Init = %+v, %v", forced, err)
+		}
+		if _, err := Claim(ctx, s, "n1", "", nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Init(ctx, s, args, InitOptions{Force: true, PodCIDR: "172.16.0.0/12"}); err != nil {
+			t.Fatalf("idempotent forced Init with claims failed: %v", err)
+		}
+		if _, err := Init(ctx, s, args, InitOptions{Force: true, PodCIDR: "10.99.0.0/16"}); err == nil || !strings.Contains(err.Error(), "while claims exist (n1)") {
+			t.Fatalf("forced Init changing pool with claims = %v, want claims-exist error", err)
 		}
 	})
 }

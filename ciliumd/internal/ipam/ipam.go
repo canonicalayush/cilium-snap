@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -96,6 +97,21 @@ func Init(ctx context.Context, s store.Store, k8sSnapArgsDir string, o InitOptio
 		return PoolConfig{}, err
 	}
 	if o.Force {
+		existing, err := claims(ctx, s)
+		if err != nil {
+			return PoolConfig{}, err
+		}
+		if len(existing) > 0 {
+			if cur, cerr := loadConfig(ctx, s); cerr == nil && cur == cfg {
+				return cfg, nil
+			}
+			nodes := make([]string, 0, len(existing))
+			for n := range existing {
+				nodes = append(nodes, n)
+			}
+			slices.Sort(nodes)
+			return PoolConfig{}, fmt.Errorf("cannot change IPAM pool while claims exist (%s); release them first", strings.Join(nodes, ", "))
+		}
 		return cfg, s.Put(ctx, ConfigKey, string(data))
 	}
 	created, err := s.PutIfNotExists(ctx, ConfigKey, string(data))
@@ -260,6 +276,9 @@ func Claim(ctx context.Context, s store.Store, node, override string, localPrefi
 		}
 		if reason := conflict(p, others, svc, localPrefixes); reason != "" {
 			return "", fmt.Errorf("range %s %s", p, reason)
+		}
+		if !base.Contains(p.Addr()) || p.Bits() < base.Bits() {
+			return "", fmt.Errorf("range %s outside pod CIDR %s", p, base)
 		}
 		// Always write to bump ModRev and invalidate any pending GC mark.
 		if err := s.Put(ctx, key, p.String()); err != nil {
