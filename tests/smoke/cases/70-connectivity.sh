@@ -65,7 +65,7 @@ test_cni_add_allocates_from_pod_cidr() {
   assert_eq "$ip" "$ns_addr" "namespace interface carries the allocated IP"
 
   ns_route="$(ip netns exec "$SMOKE_NS_A" ip -4 route show default)"
-  assert_contains "$ns_route" "$(snap_config LOCAL_ROUTER_IPV4)" \
+  assert_contains "$ns_route" "$(cilium_router_ip)" \
     "namespace default route points at the cilium router IP"
 
   # IPAM accounting moved.

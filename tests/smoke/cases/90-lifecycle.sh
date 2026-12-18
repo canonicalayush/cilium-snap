@@ -36,7 +36,7 @@ test_existing_endpoint_survives_agent_restart() {
   write_lifecycle_netconf
 
   local ns="${SMOKE_NETNS_PREFIX}-survivor" result ip ep_before ep_after router
-  router="$(snap_config LOCAL_ROUTER_IPV4)"
+  router="$(cilium_router_ip)"
 
   ip netns add "$ns" 2>/dev/null || true
   result="$(cni_invoke ADD "$ns" "/var/run/netns/${ns}" "$LIFECYCLE_NETCONF")" \
@@ -128,5 +128,5 @@ test_new_workload_after_restart() {
     || fail "endpoint never resolved an identity after restart"
 
   retry_until 30 "workload reaches the cilium router IP after restart" \
-    ip netns exec "$ns" ping -c 2 -W 2 "$(snap_config LOCAL_ROUTER_IPV4)"
+    ip netns exec "$ns" ping -c 2 -W 2 "$(cilium_router_ip)"
 }

@@ -69,8 +69,8 @@ host. None of that works under strict confinement.
 ## Apps
 
 - **cilium-agent**: daemon, runs `cilium/wrappers/services/cilium-agent`.
-- **ciliumd**: daemon, runs `ciliumd run` (label sync and GC in standalone
-  mode, the CiliumNode podCIDR loop in kubernetes mode).
+- **ciliumd**: daemon, runs `ciliumd run` (label sync in standalone mode, the
+  CiliumNode podCIDR loop in kubernetes mode, and GC in both).
 - **ciliumctl**: the ciliumd CLI (`ipam`, `gc`, `policy`, `node-name`).
 - **cilium-dbg**, **hubble**: debug and observability CLIs.
 - **install-cni**, **setup-etcd**, **setup-k8s**: one-shot commands.
@@ -92,7 +92,8 @@ over a small `store` interface (etcd, plus an in-memory fake for tests).
   the rendered file changed and the services are already running.
 - **remove** (once): releases this node's IPAM claim and node records from
   etcd (best effort), deletes exactly the CNI files install-cni recorded, and
-  removes the etcd firewall chain.
+  removes the etcd firewall chain only when the `etcd` snap is disabled and
+  inactive (or not installed), retaining it with a warning otherwise.
 
 ## Agent startup sequence
 

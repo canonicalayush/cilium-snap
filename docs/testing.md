@@ -72,8 +72,9 @@ GC of a dead node's claim, then the switch to `mode=kubernetes`
 (`setup-k8s`, CiliumNode podCIDRs, traffic, CNP enforcement). It exits
 non-zero at the first failure and names the stage. Use a `100.64.0.0/16`-style
 pod CIDR if the lab bridge ACL rejects private ranges outside its subnet.
-If the kubelet pod list returns 403, run `cilium-snap.setup-k8s --rbac-only`
-on the control plane.
+Standalone label sync uses kubelet's native `/etc/kubernetes/kubelet.conf`
+credentials and needs no `setup-k8s`; Kubernetes mode uses the dedicated
+`kube-system/cilium-snap` ServiceAccount kubeconfig rendered by `setup-k8s`.
 
 ## Writing a new case
 

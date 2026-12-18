@@ -49,6 +49,16 @@ cluster_pod_cidr() {
   "$CILIUMCTL" ipam show --field pod-cidr
 }
 
+# cilium_router_ip -- the IPv4 address of cilium_host (LOCAL_ROUTER_IPV4 in
+# native mode; allocated from the node pod CIDR in tunnel mode).
+cilium_router_ip() {
+  if [ "$(snap_config ROUTING_MODE)" = native ]; then
+    snap_config LOCAL_ROUTER_IPV4
+  else
+    ip -4 -o addr show cilium_host | awk '{print $4; exit}' | cut -d/ -f1
+  fi
+}
+
 cilium_status_json() {
   "$CILIUM_DBG" status -o json 2>/dev/null
 }

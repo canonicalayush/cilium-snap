@@ -14,7 +14,7 @@ ciliumd when the rendered file changed.
 | `mode` | standalone | `standalone` (kvstore identities, ciliumd label sync) or `kubernetes` (CRD identities, CiliumNode IPAM; run `cilium-snap.setup-k8s` first). |
 | `debug` | false | Verbose agent logging. |
 | `ipam` | cluster-pool | IPAM mode (standalone). cluster-pool needs a per-node range, carved by ciliumd. delegated-plugin also works but needs an external CNI IPAM plugin. Other upstream modes need an apiserver. |
-| `routing-mode` | native | `native` or `tunnel`. `local-router-ipv4` is only passed in native mode. |
+| `routing-mode` | tunnel | `tunnel` (overlay default, matches k8s-snap and upstream Cilium) or `native`. `local-router-ipv4` is only passed in native mode. |
 | `native-routing-cidr` | (empty) | Required by native routing plus masquerade. Empty uses the cluster pod CIDR (`cilium-snap.ciliumctl ipam show --field pod-cidr`). |
 | `local-router-ipv4` | 169.254.1.1 | Required by delegated-plugin IPAM, harmless under cluster-pool. |
 | `enable-ipv4` / `enable-ipv6` | true / false | Single-stack IPv4 by default. |
@@ -35,7 +35,7 @@ ciliumd when the rendered file changed.
 | `cluster-name` / `cluster-id` | default / 0 | Namespaces this agent's kvstore state when several agent groups share one etcd. cluster-id must be 0-255; cilium rejects anything above. |
 | `enable-auto-direct-node-routes` | false | Installs direct routes between node pod CIDRs, no overlay. Only works when the agent hosts share one L2 segment. |
 | `gc-interval` | 15m | How often ciliumd garbage-collects stale identity masters and IPAM claims. A Go duration. |
-| `k8s-kubeconfig` | /etc/kubernetes/kubelet.conf | Credentials ciliumd (label sync, kubernetes mode) and, in kubernetes mode, the agent use. |
+| `k8s-kubeconfig` | mode-dependent | Credentials ciliumd (label sync, kubernetes mode) and, in kubernetes mode, the agent use. Defaults to `/etc/kubernetes/kubelet.conf` in standalone mode and `/var/snap/cilium-snap/common/k8s.kubeconfig` (rendered by `setup-k8s`) in kubernetes mode. |
 
 ## etcd keys
 
@@ -46,7 +46,7 @@ with k8s-snap's etcd on 2379/2380.
 |---|---|---|
 | `etcd-listen-url` | http://127.0.0.1:2479 | Where the agent and ciliumd look for etcd. |
 | `etcd-wait-seconds` | 60 | How long a wrapper waits for etcd to be healthy; the service exits non-zero (and is restarted) if it is not. |
-| `etcd-bind-address` | 127.0.0.1:2479 | The client URL setup-etcd renders into the etcd snap's config. Re-run `cilium-snap.setup-etcd --force` after changing this. |
+| `etcd-bind-address` | 127.0.0.1:2479 | The client URL setup-etcd renders into the etcd snap's config (wildcard `0.0.0.0`/`*` and IPv6 addresses are rejected). Re-run `cilium-snap.setup-etcd --force` after changing this. |
 | `etcd-allowed-cidrs` | (empty) | Space/comma separated CIDRs allowed to reach a non-loopback etcd. Required whenever `etcd-bind-address` is not loopback (setup-etcd exits 1 with `refusing to bind etcd to <addr> without etcd-allowed-cidrs`). |
 
 ## Pod labels (standalone mode)
@@ -110,7 +110,9 @@ sudo cilium-snap.setup-etcd --force
 
 setup-etcd then maintains the `CILIUM-SNAP-ETCD` iptables chain (loopback and
 the allowed CIDRs accepted, everything else dropped on ports 2479/2480); the
-agent wrapper reapplies it at every start and the remove hook deletes it.
+agent wrapper reapplies it at every start. The remove hook deletes the chain
+only when the `etcd` snap is disabled and inactive (or not installed), and
+otherwise retains it with a warning.
 
 On every other host:
 
@@ -125,17 +127,32 @@ after its kvstore node record expires (15 minutes) plus two GC rounds;
 
 All nodes sharing one etcd instance must use the same cluster-name.
 
-With the default `routing-mode=native`, cross-node pod traffic requires routes
-to peer pod CIDRs: set `enable-auto-direct-node-routes=true` on every node if
-they share an L2 segment, use `routing-mode=tunnel`, or configure external /
-BGP routes.
+With the default `routing-mode=tunnel`, cross-node pod traffic is encapsulated
+automatically. If you switch to `routing-mode=native`, provide routes to peer
+pod CIDRs via `enable-auto-direct-node-routes=true` (shared L2 segment only)
+or external / BGP routes.
 
 ## Security posture
 
-- etcd is plaintext HTTP without authentication; the iptables allow-list is
-  its only protection, and IPv6 is not covered.
-- In kubernetes mode every node's kubelet identity (group `system:nodes`)
-  gets cluster-wide read access to pods, namespaces, services, and nodes,
-  and cluster-wide write access to CiliumNodes, CiliumIdentities and
-  CiliumEndpoints through `cilium/manifests/rbac.yaml`.
-- There is no credential rotation or revocation.
+- etcd is plaintext HTTP without authentication; the `CILIUM-SNAP-ETCD`
+  allow-list (IPv4 allow-list plus IPv6 `DROP` on the etcd ports) is its only
+  protection.
+- For non-loopback binds, `setup-etcd` installs and enables a self-contained
+  `/etc/systemd/system/cilium-snap-etcd-firewall.service` ordered
+  `Before=snap.etcd.etcd.service` so the chain is restored on boot before etcd
+  listens (with no `$SNAP` dependency, so it is also retained alongside the
+  live rules if `snap remove` runs while `etcd` is still enabled or active).
+- In kubernetes mode `cilium-snap.setup-k8s` provisions a dedicated
+  `ServiceAccount` (`kube-system/cilium-snap`) with cluster-wide read access to
+  pods, namespaces, services, and nodes, and cluster-wide write access to
+  CiliumNodes, CiliumIdentities, and CiliumEndpoints through
+  `cilium/manifests/rbac.yaml`, written to `$SNAP_COMMON/k8s.kubeconfig`
+  (`0600`, root-owned). Every node shares this same long-lived token, so
+  compromising any single node exposes cluster-wide Cilium CRD write access
+  until the token is rotated across all nodes.
+- There is no automatic credential rotation or revocation. To rotate or revoke
+  the Kubernetes-mode token, delete the `kube-system/cilium-snap-token` Secret
+  (`k8s kubectl -n kube-system delete secret cilium-snap-token`), re-run
+  `sudo cilium-snap.setup-k8s`, copy the new
+  `/var/snap/cilium-snap/common/k8s.kubeconfig` to every node, and restart
+  `cilium-snap`.

@@ -92,13 +92,16 @@ The pod CIDR and service CIDR are read from k8s-snap's args files
 every kubelet-managed pod its identity labels, so pods get connectivity with no
 manual steps.
 
-Cross-node pod traffic under the default `routing-mode=native` also requires
-routes to peer pod CIDRs: set `enable-auto-direct-node-routes=true` on every
-node when they share an L2 segment, switch to `routing-mode=tunnel`, or provide
-external / BGP routes.
+Cross-node pod traffic works out of the box under the default
+`routing-mode=tunnel`. If you switch to `routing-mode=native`, provide routes
+to peer pod CIDRs via `enable-auto-direct-node-routes=true` (shared L2 segment
+only) or external / BGP routes.
 
 To switch to Kubernetes mode, run once on a control plane
-`sudo cilium-snap.setup-k8s`, then `sudo snap set cilium-snap mode=kubernetes`
+`sudo cilium-snap.setup-k8s` (which renders
+`/var/snap/cilium-snap/common/k8s.kubeconfig` for the dedicated
+`kube-system/cilium-snap` ServiceAccount), copy that file to every node, and
+run `sudo snap set cilium-snap mode=kubernetes k8s-kubeconfig=/var/snap/cilium-snap/common/k8s.kubeconfig`
 on every node.
 
 ## 7. Configure runtime options
@@ -115,5 +118,7 @@ Full key reference in configuration.md, including the multi-agent setup.
 sudo snap remove cilium-snap
 ```
 
-Removes the CNI files install-cni recorded, the etcd firewall chain, and
-releases this node's IPAM claim and kvstore node records from etcd. The etcd snap itself is not touched.
+Removes the CNI files install-cni recorded, removes the etcd firewall chain if
+the `etcd` snap is disabled and inactive (retaining it with a warning
+otherwise), and releases this node's IPAM claim and kvstore node records from
+etcd. The etcd snap itself is not touched.

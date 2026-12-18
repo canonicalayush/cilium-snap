@@ -85,9 +85,11 @@ no_init_endpoints() {
 
 deploy_pods() {
   local node1 node2
-  node1="$(k1 get node -l '!node-role.kubernetes.io/worker' -o name | head -1)"
-  node1="${node1#node/}"
-  node2="$(k1 get nodes -o name | sed 's#node/##' | grep -vx "$node1" | head -1)"
+  node1="$(n1 $CTL node-name)"
+  node2="$(n2 $CTL node-name)"
+  if [ -z "$node1" ] || [ -z "$node2" ] || [ "$node1" = "$node2" ]; then
+    die "invalid node names: '$node1' / '$node2'"
+  fi
   k1 apply -f - <<YAML
 apiVersion: v1
 kind: Pod
@@ -108,7 +110,12 @@ kind: Pod
 metadata: {name: e2e-b, labels: {app: e2e-b}}
 spec:
   nodeName: $node2
-  containers: [{name: c, image: $E2E_SERVER_IMAGE}]
+  containers:
+  - name: c
+    image: $E2E_SERVER_IMAGE
+    readinessProbe:
+      tcpSocket: {port: 80}
+      periodSeconds: 1
 YAML
   k1 wait --for=condition=Ready pod/e2e-a pod/e2e-b pod/e2e-c --timeout=300s
 }
@@ -147,15 +154,13 @@ done
 stage "node 1: etcd, IPAM pool, CNI"
 n1 snap install etcd
 n1 snap set cilium-snap "pod-cidr=$E2E_POD_CIDR" "etcd-bind-address=$NODE1_IP:2479" \
-  "etcd-listen-url=http://$NODE1_IP:2479" "etcd-allowed-cidrs=$ETCD_ALLOWED_CIDRS" \
-  enable-auto-direct-node-routes=true
+  "etcd-listen-url=http://$NODE1_IP:2479" "etcd-allowed-cidrs=$ETCD_ALLOWED_CIDRS"
 n1 cilium-snap.setup-etcd --force
 n1 cilium-snap.install-cni
 n1 snap restart cilium-snap
 
 stage "node 2: remote etcd, CNI"
-n2 snap set cilium-snap "etcd-listen-url=http://$NODE1_IP:2479" \
-  enable-auto-direct-node-routes=true
+n2 snap set cilium-snap "etcd-listen-url=http://$NODE1_IP:2479"
 n2 cilium-snap.install-cni
 n2 snap restart cilium-snap
 
@@ -220,19 +225,24 @@ wait_for 180 "node 2 agent Ok" agent_ok "${N2[@]}"
 stage "switch to kubernetes mode"
 delete_pods
 n1 cilium-snap.setup-k8s
-n1 snap set cilium-snap mode=kubernetes
-n2 snap set cilium-snap mode=kubernetes
+K8S_KUBECONFIG=/var/snap/cilium-snap/common/k8s.kubeconfig
+n1 cat "$K8S_KUBECONFIG" | n2 sh -c "mkdir -p /var/snap/cilium-snap/common && umask 077 && cat > '$K8S_KUBECONFIG'"
+n1 snap set cilium-snap mode=kubernetes "k8s-kubeconfig=$K8S_KUBECONFIG"
+n2 snap set cilium-snap mode=kubernetes "k8s-kubeconfig=$K8S_KUBECONFIG"
 CIDR1="$(n1 $CTL ipam show --field node-cidr)"
 CIDR2="$(n2 $CTL ipam show --field node-cidr)"
 NODE1_NAME="$(n1 $CTL node-name)"
 NODE2_NAME="$(n2 $CTL node-name)"
 wait_for 300 "CiliumNode $NODE1_NAME has podCIDRs $CIDR1" podcidr_is "$NODE1_NAME" "$CIDR1"
 wait_for 300 "CiliumNode $NODE2_NAME has podCIDRs $CIDR2" podcidr_is "$NODE2_NAME" "$CIDR2"
+wait_for 180 "node 1 agent Ok" agent_ok "${N1[@]}"
+wait_for 180 "node 2 agent Ok" agent_ok "${N2[@]}"
 deploy_pods
 assert_connectivity
 
 stage "CNP enforcement (kubectl)"
 B_IP="$(pod_ip e2e-b)"
+reaches e2e-c "http://$B_IP"
 k1 apply -f - <<YAML
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
@@ -251,7 +261,7 @@ YAML
 wait_for 90 "e2e-c is denied" denied e2e-c "http://$B_IP"
 reaches e2e-a "http://$B_IP"
 k1 delete ciliumnetworkpolicy "$POLICY"
-
+wait_for 90 "e2e-c reaches e2e-b again" reaches e2e-c "http://$B_IP"
 stage "cleanup"
 delete_pods
 echo "e2e PASSED"

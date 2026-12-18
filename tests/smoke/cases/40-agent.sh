@@ -181,8 +181,12 @@ test_routing_and_masquerade_configuration() {
 test_proxy_binds_router_ip() {
   local proxy_ip
   proxy_ip="$(cilium_status_field '.proxy.ip')"
-  assert_eq "$(snap_config LOCAL_ROUTER_IPV4)" "$proxy_ip" \
-    "proxy binds the configured router IP"
+  if [ "$(snap_config ROUTING_MODE)" = native ]; then
+    assert_eq "$(snap_config LOCAL_ROUTER_IPV4)" "$proxy_ip" \
+      "proxy binds the configured router IP"
+  else
+    ip_in_cidr "$proxy_ip" "$(node_cidr)" || fail "proxy IP $proxy_ip is outside node CIDR $(node_cidr)"
+  fi
 }
 
 test_cni_config_management_disabled() {
