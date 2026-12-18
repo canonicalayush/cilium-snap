@@ -41,7 +41,14 @@ cilium::etcd::validate_bind
 
 mkdir -p "$ETCD_DATA_DIR"
 
-cat > "$ETCD_CONF" <<YAML
+# Apply the firewall before writing a non-loopback etcd.conf.yml so a mid-run
+# failure never leaves an unprotected config on disk.
+cilium::etcd::firewall
+cilium::etcd::install_firewall_unit
+
+tmp_conf="$(mktemp "$ETCD_COMMON/.etcd.conf.yml.XXXXXX")"
+trap 'rm -f "$tmp_conf"' EXIT
+cat > "$tmp_conf" <<YAML
 # Rendered by cilium-snap.setup-etcd from \$SNAP_DATA/config.env. Re-run
 # (with --force) after changing etcd-bind-address.
 name: cilium-snap
@@ -57,17 +64,20 @@ initial-cluster: cilium-snap=http://${ETCD_PEER_ADDRESS}
 auto-compaction-mode: periodic
 auto-compaction-retention: "1h"
 YAML
-
-cilium::etcd::firewall
+chmod 0644 "$tmp_conf"
+mv -f "$tmp_conf" "$ETCD_CONF"
+trap - EXIT
 
 # `snap start` on an active service is a no-op and won't pick up a
 # rewritten config; always follow with `snap restart` too.
 snap start --enable etcd
 snap restart etcd
-case "${ETCD_BIND_ADDRESS%:*}" in
-  127.* | localhost) cilium::remove::firewall ;;
-  *) cilium::etcd::prune_firewall_ports ;;
-esac
+if cilium::util::is_loopback_host "${ETCD_BIND_ADDRESS%:*}"; then
+  cilium::remove::firewall
+  cilium::remove::firewall_unit
+else
+  cilium::etcd::prune_firewall_ports
+fi
 echo "etcd snap configured and started, listening on ${ETCD_BIND_ADDRESS}"
 # Wait and initialise against the bind address just written, even if
 # etcd-listen-url hasn't been updated yet.

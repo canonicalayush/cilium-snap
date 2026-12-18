@@ -13,11 +13,11 @@ LIB_DIR="$SNAP_COMMON/cilium/lib"
 POLICIES_DIR="$SNAP_COMMON/policies"
 mkdir -p "$STATE_DIR" "$LIB_DIR" "$POLICIES_DIR" /var/run/cilium
 
+cilium::etcd::firewall
 cilium::util::mounts
 cilium::util::stage_datapath "$LIB_DIR"
 # k8s-snap removal wipes /opt/cni/bin; restore cilium-cni on every start.
 cilium::cni::ensure_binary
-cilium::etcd::firewall
 
 # etcd is a separate snap with no systemd ordering guarantee. It holds the
 # IPAM claims in both modes and the identities in standalone mode.
@@ -62,6 +62,10 @@ set -- \
 [ -z "$EGRESS_INTERFACE" ] || set -- "$@" --egress-masquerade-interfaces="$EGRESS_INTERFACE"
 
 if [ "$MODE" = kubernetes ]; then
+  if [ ! -r "$K8S_KUBECONFIG" ]; then
+    echo "kubernetes mode requires readable kubeconfig at $K8S_KUBECONFIG; run cilium-snap.setup-k8s on a control plane and copy k8s.kubeconfig to this node" >&2
+    exit 1
+  fi
   # CRD identities, and the CiliumNode podCIDRs that ciliumd fills from the claim.
   set -- "$@" \
     --enable-k8s=true \
@@ -88,5 +92,6 @@ else
     --static-cnp-path="$POLICIES_DIR"
 fi
 
+set -f
 # shellcheck disable=SC2086
 exec "$SNAP/usr/bin/cilium-agent" "$@" $EXTRA_ARGS

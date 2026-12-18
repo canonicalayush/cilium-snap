@@ -155,7 +155,7 @@ parts:
     source: ciliumd
     override-build: |
       mkdir -p "$CRAFT_PART_INSTALL/bin"
-      go build -trimpath -ldflags "-s -w" -o "$CRAFT_PART_INSTALL/bin/ciliumd" ./cmd/ciliumd
+      CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$CRAFT_PART_INSTALL/bin/ciliumd" ./cmd/ciliumd
 
 apps:
   cilium-agent:
