@@ -69,6 +69,9 @@ func fromLookup(env func(string) string, hostname func() (string, error)) (Confi
 	if c.NodeCIDRMask, err = strconv.Atoi(str("NODE_CIDR_MASK", "24")); err != nil {
 		return Config{}, fmt.Errorf("invalid NODE_CIDR_MASK: %w", err)
 	}
+	if c.NodeCIDRMask < 16 || c.NodeCIDRMask > 30 {
+		return Config{}, fmt.Errorf("invalid NODE_CIDR_MASK %d: want 16-30", c.NodeCIDRMask)
+	}
 	// Cilium caps cluster-id at 255 (MaxConnectedClusters) and rejects the
 	// agent's config above it; keep ciliumd in step so a bad value fails
 	// here instead of crash-looping only the agent.

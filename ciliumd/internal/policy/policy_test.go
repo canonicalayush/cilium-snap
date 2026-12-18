@@ -57,6 +57,7 @@ func TestValidate(t *testing.T) {
 		{"wrong field type", "p.yaml", "kind: CiliumNetworkPolicy\nspec: 3\n", "invalid policy"},
 		{"invalid rule", "p.yaml", "kind: CiliumNetworkPolicy\nmetadata:\n  name: x\n  namespace: d\nspec: {}\n", "invalid policy"},
 		{"no spec", "p.yaml", "kind: CiliumNetworkPolicy\nmetadata:\n  name: x\n  namespace: d\n", "invalid policy"},
+		{"null entry in specs", "p.yaml", "kind: CiliumNetworkPolicy\nmetadata:\n  name: x\n  namespace: d\nspecs:\n  - null\n", "specs[0] is null"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -123,7 +124,7 @@ func TestInstallRemoveList(t *testing.T) {
 
 func TestInstallTempFileIsIgnoredByAgent(t *testing.T) {
 	// The temporary name must not be loadable by the agent: not a .yaml file.
-	if fileNameError(".allow-a.yaml.12345.tmp") == nil {
+	if fileNameError(".tmp.12345") == nil {
 		t.Fatal("temporary file name would be loaded by cilium-agent")
 	}
 }
@@ -166,12 +167,15 @@ func TestQuarantine(t *testing.T) {
 	if err := os.Symlink(filepath.Join(dir, "missing-target"), filepath.Join(dir, "dangling.yaml")); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Mkdir(filepath.Join(dir, "subdir.yaml"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	moved, err := Quarantine(discard, dir, rejected, "default")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(moved, []string{"broken.yaml", "dangling.yaml", "wrong-kind.yaml"}) {
+	if !slices.Equal(moved, []string{"broken.yaml", "dangling.yaml", "subdir.yaml", "wrong-kind.yaml"}) {
 		t.Fatalf("moved = %v", moved)
 	}
 	var left []string
@@ -191,5 +195,16 @@ func TestQuarantine(t *testing.T) {
 
 	if moved, err := Quarantine(discard, dir, rejected, "default"); err != nil || len(moved) != 0 {
 		t.Fatalf("second run moved %v, err %v", moved, err)
+	}
+
+	// Re-quarantining over existing file/dir collisions in rejectedDir must succeed.
+	if err := os.Mkdir(filepath.Join(dir, "broken.yaml"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "subdir.yaml"), []byte("not: [valid\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if moved, err := Quarantine(discard, dir, rejected, "default"); err != nil || !slices.Equal(moved, []string{"broken.yaml", "subdir.yaml"}) {
+		t.Fatalf("collision run moved %v, err %v", moved, err)
 	}
 }

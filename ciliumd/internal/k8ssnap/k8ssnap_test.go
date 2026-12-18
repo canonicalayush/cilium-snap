@@ -16,12 +16,12 @@ func writeArgs(t *testing.T, dir, name, content string) {
 
 func TestParseArgsFile(t *testing.T) {
 	dir := t.TempDir()
-	writeArgs(t, dir, "x", "# comment\n--quoted=\"a b\"\n--plain=c\n--single='d'\n\n--empty=\n--cidr=\"10.1.0.0/16,fd01::/108\"\n")
+	writeArgs(t, dir, "x", "# comment\n--quoted=\"a b\"\n--plain=c\n--single='d'\n\n--empty=\n--spaced value\n--spaced-quoted \"e f\"\n--feature-gates AllAlpha=true\n--cidr=\"10.1.0.0/16,fd01::/108\"\n")
 	got, err := ParseArgsFile(filepath.Join(dir, "x"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{"quoted": "a b", "plain": "c", "single": "d", "empty": "", "cidr": "10.1.0.0/16,fd01::/108"}
+	want := map[string]string{"quoted": "a b", "plain": "c", "single": "d", "empty": "", "spaced": "value", "spaced-quoted": "e f", "feature-gates": "AllAlpha=true", "cidr": "10.1.0.0/16,fd01::/108"}
 	if len(got) != len(want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
@@ -48,6 +48,14 @@ func TestCIDRs(t *testing.T) {
 	}
 	if v, err := ServiceCIDR(dir); v != "10.152.183.0/24" || err != nil {
 		t.Errorf("ServiceCIDR = %q, %v", v, err)
+	}
+	writeArgs(t, dir, "kube-proxy", "--cluster-cidr=\"fd01::/108,10.2.0.0/16\"\n")
+	writeArgs(t, dir, "kube-apiserver", "--service-cluster-ip-range=\"fd02::/108,10.152.184.0/24\"\n")
+	if v, err := PodCIDR(dir); v != "10.2.0.0/16" || err != nil {
+		t.Errorf("IPv6-first dual-stack PodCIDR = %q, %v; want 10.2.0.0/16", v, err)
+	}
+	if v, err := ServiceCIDR(dir); v != "10.152.184.0/24" || err != nil {
+		t.Errorf("IPv6-first dual-stack ServiceCIDR = %q, %v; want 10.152.184.0/24", v, err)
 	}
 }
 

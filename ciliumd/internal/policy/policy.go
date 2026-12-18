@@ -53,6 +53,11 @@ func Validate(logger *slog.Logger, clusterName, filename string, data []byte) er
 	default:
 		return fmt.Errorf("unsupported kind %q: want CiliumNetworkPolicy or CiliumClusterwideNetworkPolicy", cnp.Kind)
 	}
+	for i, rule := range cnp.Specs {
+		if rule == nil {
+			return fmt.Errorf("invalid policy: specs[%d] is null", i)
+		}
+	}
 	if _, err := cnp.Parse(logger, clusterName); err != nil {
 		return fmt.Errorf("invalid policy: %w", err)
 	}
@@ -139,7 +144,7 @@ func List(dir string) ([]string, error) {
 // Validate into rejectedDir, and returns their names. Files the agent ignores
 // by name are left alone.
 func Quarantine(logger *slog.Logger, dir, rejectedDir, clusterName string) (moved []string, err error) {
-	names, err := List(dir)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -147,18 +152,18 @@ func Quarantine(logger *slog.Logger, dir, rejectedDir, clusterName string) (move
 		return nil, err
 	}
 	var errs []error
-	for _, name := range names {
+	for _, e := range entries {
+		name := e.Name()
 		if fileNameError(name) != nil {
 			continue
 		}
 		path := filepath.Join(dir, name)
 		data, err := os.ReadFile(path)
 		if err != nil {
-			// The agent Fatals on any name-valid .yaml it cannot read, so an
-			// unreadable file (broken symlink, bad permissions) is quarantined
-			// like an unparsable one.
-			if rerr := os.Rename(path, filepath.Join(rejectedDir, name)); rerr != nil {
-				errs = append(errs, err)
+			// The agent Fatals on any name-valid .yaml it cannot read, including
+			// broken symlinks, bad permissions, or .yaml-named subdirectories.
+			if rerr := quarantineMove(path, filepath.Join(rejectedDir, name)); rerr != nil {
+				errs = append(errs, rerr)
 				continue
 			}
 			logger.Error("rejected unreadable policy file", "file", path, "moved-to", rejectedDir, "error", err)
@@ -169,7 +174,7 @@ func Quarantine(logger *slog.Logger, dir, rejectedDir, clusterName string) (move
 		if verr == nil {
 			continue
 		}
-		if err := os.Rename(path, filepath.Join(rejectedDir, name)); err != nil {
+		if err := quarantineMove(path, filepath.Join(rejectedDir, name)); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -177,4 +182,11 @@ func Quarantine(logger *slog.Logger, dir, rejectedDir, clusterName string) (move
 		moved = append(moved, name)
 	}
 	return moved, errors.Join(errs...)
+}
+
+func quarantineMove(src, dst string) error {
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	return os.Rename(src, dst)
 }

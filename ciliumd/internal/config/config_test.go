@@ -29,6 +29,10 @@ func TestInvalid(t *testing.T) {
 	for _, env := range []map[string]string{
 		{"MODE": "bogus"},
 		{"NODE_CIDR_MASK": "x"},
+		{"NODE_CIDR_MASK": "0"},
+		{"NODE_CIDR_MASK": "15"},
+		{"NODE_CIDR_MASK": "31"},
+		{"NODE_CIDR_MASK": "-1"},
 		{"GC_INTERVAL": "soon"},
 		{"GC_INTERVAL": "0s"},
 		{"CLUSTER_ID": "abc"},

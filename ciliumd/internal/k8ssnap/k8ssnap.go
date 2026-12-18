@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,7 +31,11 @@ func ParseArgsFile(path string) (map[string]string, error) {
 		if !strings.HasPrefix(line, "--") {
 			continue
 		}
-		key, value, _ := strings.Cut(strings.TrimLeft(line, "-"), "=")
+		trimmed := strings.TrimLeft(line, "-")
+		key, value := trimmed, ""
+		if i := strings.IndexAny(trimmed, "= \t"); i >= 0 {
+			key, value = trimmed[:i], trimmed[i+1:]
+		}
 		args[key] = unquote(strings.TrimSpace(value))
 	}
 	return args, sc.Err()
@@ -56,20 +61,34 @@ func flag(argsDir, service, name string) (string, error) {
 	return args[name], nil
 }
 
-// PodCIDR returns the first CIDR of --cluster-cidr in args/kube-proxy, or ""
+// firstIPv4CIDR returns the first IPv4 prefix in a comma-separated CIDR list,
+// falling back to the first trimmed entry if none is IPv4.
+func firstIPv4CIDR(v string) string {
+	first := ""
+	for part := range strings.SplitSeq(v, ",") {
+		s := strings.TrimSpace(part)
+		if first == "" {
+			first = s
+		}
+		if p, err := netip.ParsePrefix(s); err == nil && p.Addr().Is4() {
+			return s
+		}
+	}
+	return first
+}
+
+// PodCIDR returns the IPv4 CIDR of --cluster-cidr in args/kube-proxy, or ""
 // if the node has none.
 func PodCIDR(argsDir string) (string, error) {
 	v, err := flag(argsDir, "kube-proxy", "cluster-cidr")
-	first, _, _ := strings.Cut(v, ",")
-	return strings.TrimSpace(first), err
+	return firstIPv4CIDR(v), err
 }
 
-// ServiceCIDR returns the first CIDR of --service-cluster-ip-range in
+// ServiceCIDR returns the IPv4 CIDR of --service-cluster-ip-range in
 // args/kube-apiserver, or "" if the node is not a control plane node.
 func ServiceCIDR(argsDir string) (string, error) {
 	v, err := flag(argsDir, "kube-apiserver", "service-cluster-ip-range")
-	first, _, _ := strings.Cut(v, ",")
-	return strings.TrimSpace(first), err
+	return firstIPv4CIDR(v), err
 }
 
 // NodeName returns the Kubernetes node name: $NODE_NAME, else
