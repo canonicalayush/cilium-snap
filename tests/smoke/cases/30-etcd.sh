@@ -63,10 +63,10 @@ test_etcd_holds_cilium_node_state() {
 
   local alloc_cidr
   alloc_cidr="$(printf '%s' "$node_json" | jq -r '.IPv4AllocCIDR.IP')"
-  local configured_range
-  configured_range="$(snap_config IPV4_RANGE)"
-  assert_eq "${configured_range%%/*}" "$alloc_cidr" \
-    "node advertises the configured pod CIDR base ($configured_range)"
+  local claimed_range
+  claimed_range="$(node_cidr)"
+  assert_eq "${claimed_range%%/*}" "$alloc_cidr" \
+    "node advertises its claimed pod CIDR base ($claimed_range)"
 }
 
 test_agent_sees_kvstore() {

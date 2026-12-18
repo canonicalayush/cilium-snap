@@ -52,12 +52,12 @@ test_cni_add_allocates_from_pod_cidr() {
 
   local ip range
   ip="$(attach_namespace "$SMOKE_NS_A" "app=smoke-a")" || fail "could not attach $SMOKE_NS_A"
-  range="$(snap_config IPV4_RANGE)"
+  range="$(node_cidr)"
   info "allocated $ip"
 
-  # Belongs to the configured /16 pod range.
-  ip_in_cidr "$ip" "$range" || fail "allocated IP $ip is outside the pod CIDR $range"
-  log "ok: allocated IP is inside the pod CIDR ($range)"
+  # Belongs to this node's claimed pod block.
+  ip_in_cidr "$ip" "$range" || fail "allocated IP $ip is outside the node pod CIDR $range"
+  log "ok: allocated IP is inside the node pod CIDR ($range)"
 
   # The namespace really got the address and the cilium gateway route.
   local ns_addr ns_route
@@ -65,7 +65,7 @@ test_cni_add_allocates_from_pod_cidr() {
   assert_eq "$ip" "$ns_addr" "namespace interface carries the allocated IP"
 
   ns_route="$(ip netns exec "$SMOKE_NS_A" ip -4 route show default)"
-  assert_contains "$ns_route" "$(snap_config LOCAL_ROUTER_IPV4)" \
+  assert_contains "$ns_route" "$(cilium_router_ip)" \
     "namespace default route points at the cilium router IP"
 
   # IPAM accounting moved.

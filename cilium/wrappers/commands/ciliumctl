@@ -1,0 +1,8 @@
+#!/bin/bash -eu
+# ciliumctl: the ciliumd CLI (ipam, gc, policy, node-name).
+
+# shellcheck disable=SC1091
+. "$SNAP/cilium/lib.sh"
+cilium::common::setup_env
+
+exec "$SNAP/bin/ciliumd" "$@"

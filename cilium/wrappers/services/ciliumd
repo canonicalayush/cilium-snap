@@ -1,0 +1,12 @@
+#!/bin/bash -eu
+# ciliumd: label sync and garbage collection (standalone), CiliumNode IPAM (kubernetes).
+
+# shellcheck disable=SC1091
+. "$SNAP/cilium/lib.sh"
+cilium::common::setup_env
+
+K8S_NODE_NAME="$("$SNAP/bin/ciliumd" node-name)"
+export K8S_NODE_NAME
+cilium::util::wait_etcd
+
+exec "$SNAP/bin/ciliumd" run

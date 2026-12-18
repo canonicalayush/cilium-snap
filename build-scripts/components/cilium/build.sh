@@ -30,3 +30,23 @@ make \
   PKG_BUILD=1 \
   NOSTRIP=1 \
   build-container install-container-binary
+
+# CRDs for kubernetes mode (`cilium-snap.setup-k8s`). The operator normally
+# registers these from the same embedded YAML; without one, they are applied by
+# hand. Only the CRDs the agent in this snap consumes are shipped.
+CRD_SRC="pkg/k8s/apis/cilium.io/client/crds"
+CRD_DST="${INSTALL}/cilium/manifests/crds"
+mkdir -p "${CRD_DST}"
+for crd in \
+  v2/ciliumcidrgroups \
+  v2/ciliumclusterwidenetworkpolicies \
+  v2/ciliumendpoints \
+  v2/ciliumidentities \
+  v2/ciliumloadbalancerippools \
+  v2/ciliumnetworkpolicies \
+  v2/ciliumnodeconfigs \
+  v2/ciliumnodes \
+  v2alpha1/ciliuml2announcementpolicies \
+  v2alpha1/ciliumpodippools; do
+  cp "${CRD_SRC}/${crd}.yaml" "${CRD_DST}/$(basename "${crd}").yaml"
+done

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Services: cilium-agent is enabled and active, the external etcd snap it
+# Services: cilium-agent and ciliumd are enabled and active, the external etcd snap it
 # depends on is enabled and active, and the install hook laid out the state
 # directories the wrapper expects.
 
@@ -9,6 +9,10 @@ test_services_enabled_and_active() {
   assert_matches "$out" "${AGENT_SERVICE}[[:space:]]+enabled[[:space:]]+active" \
     "cilium-agent service is enabled and active"
 
+  # ciliumd idles (and stays active) until a kubelet.conf exists.
+  assert_matches "$out" "${CILIUMD_SERVICE}[[:space:]]+enabled[[:space:]]+active" \
+    "ciliumd service is enabled and active"
+
   out="$(snap services etcd 2>&1)" || fail "snap services etcd failed: $out"
   assert_matches "$out" "${ETCD_SERVICE}[[:space:]]+enabled[[:space:]]+active" \
     "the external etcd service is enabled and active"
@@ -16,7 +20,7 @@ test_services_enabled_and_active() {
 
 test_systemd_units_healthy() {
   local unit
-  for unit in "$ETCD_SERVICE" "$AGENT_SERVICE"; do
+  for unit in "$ETCD_SERVICE" "$AGENT_SERVICE" "$CILIUMD_SERVICE"; do
     service_active "$unit" || fail "systemd unit snap.${unit}.service is not active"
     log "ok: snap.${unit}.service is active"
 
@@ -35,10 +39,11 @@ test_state_directories_created() {
   # hook would silently change ownership semantics on refresh.
   assert_dir "${SNAP_COMMON}/cilium/state" "cilium state directory"
   assert_dir "${SNAP_COMMON}/cilium/lib" "cilium lib directory"
+  assert_dir "${SNAP_COMMON}/policies" "static policy directory"
 }
 
 test_datapath_sources_staged() {
-  # cilium-agent-wrapper rsyncs the eBPF C sources out of the read-only $SNAP
+  # the cilium-agent wrapper rsyncs the eBPF C sources out of the read-only $SNAP
   # into SNAP_COMMON on every start, because --lib-dir must be writable.
   assert_dir "${SNAP_COMMON}/cilium/lib/bpf" "staged eBPF source tree"
   assert_file "${SNAP_COMMON}/cilium/lib/bpf/bpf_lxc.c" "bpf_lxc.c staged for runtime compilation"
@@ -54,7 +59,7 @@ test_no_fatal_logs_in_current_run() {
   # mid-compile cancels clang and exits with `level=fatal` by design, so
   # older invocations carry expected noise.
   local unit inv out
-  for unit in "$ETCD_SERVICE" "$AGENT_SERVICE"; do
+  for unit in "$ETCD_SERVICE" "$AGENT_SERVICE" "$CILIUMD_SERVICE"; do
     inv="$(systemctl show "snap.${unit}.service" -p InvocationID --value)"
     [ -n "$inv" ] || fail "snap.${unit}.service has no current invocation"
 

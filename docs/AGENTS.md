@@ -7,14 +7,14 @@ and the findings index with its per-investigation write-ups in findings/.
 
 ## Key Files & Directories
 - architecture.md: build-time and runtime architecture, snap parts,
-  apps, lifecycle hooks, and the agent startup sequence.
+  apps, lifecycle hooks, the agent startup sequence and the replaced operator duties.
 - cilium-snap-architecture.svg: diagram embedded in architecture.md.
 - cilium-snap-architecture.excalidraw: editable source for the diagram,
   open at excalidraw.com.
 - setup.md: build and install walkthrough.
 - configuration.md: full `snap set` key reference and the multi-agent
   setup recipe.
-- testing.md: smoke test suite usage, structure, and CI workflows.
+- testing.md: smoke suite usage, structure, ciliumd unit tests, the two-node e2e, and CI workflows.
 - cilium-primer.md: standalone reference on upstream Cilium itself (not
   this packaging): components, eBPF datapath, identity, CRDs, routing,
   IPAM, kube-proxy replacement, policy, Hubble, the cilium/cilium-dbg/hubble

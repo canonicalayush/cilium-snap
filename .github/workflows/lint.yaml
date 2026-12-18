@@ -18,10 +18,12 @@ jobs:
 
       - name: Validate bash syntax (bash -n)
         run: |
-          find . -type f \
-            \( -name "*.sh" -o -name "install" -o -name "configure" -o -name "*-wrapper" \
-               -o -name "install-cni" -o -name "setup-etcd" \) \
-            -not -path "*/.*" -exec bash -n {} +
+          # Wrappers and hooks have no extension: select by shebang.
+          git ls-files | while IFS= read -r file; do
+            if head -n 1 "$file" | grep -qE '^#!.*(ba)?sh( |$)'; then
+              bash -n "$file"
+            fi
+          done
 
       - name: Run ShellCheck
         uses: ludeeus/action-shellcheck@2.0.0
@@ -29,6 +31,30 @@ jobs:
           scandir: '.'
         env:
           SHELLCHECK_OPTS: -e SC1090,SC1091
+
+  go:
+    name: ciliumd (gofmt, vet, test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ciliumd
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ciliumd/go.mod
+
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test ./...
 
   yaml-lint:
     name: YAML lint (yamllint)
@@ -47,7 +73,7 @@ jobs:
 
       - name: Run yamllint
         run: |
-          yamllint -c .yamllint.yaml snap/snapcraft.yaml .github/
+          yamllint -c .yamllint.yaml snap/snapcraft.yaml .github/ cilium/manifests/
 
   formatting-and-spelling:
     name: Markdown & Codespell

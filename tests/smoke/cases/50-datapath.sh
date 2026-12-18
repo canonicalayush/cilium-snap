@@ -76,9 +76,15 @@ test_cilium_host_devices_exist() {
   ip link show cilium_net >/dev/null 2>&1 || fail "cilium_net device was not created"
   log "ok: cilium_host and cilium_net exist"
 
-  addr="$(ip -4 -o addr show cilium_host | awk '{print $4}' | cut -d/ -f1)"
-  assert_eq "$(snap_config LOCAL_ROUTER_IPV4)" "$addr" \
-    "cilium_host carries the configured router IP"
+  addr="$(ip -4 -o addr show cilium_host | awk '{print $4; exit}' | cut -d/ -f1)"
+  if [ "$(snap_config ROUTING_MODE)" = native ]; then
+    assert_eq "$(snap_config LOCAL_ROUTER_IPV4)" "$addr" \
+      "cilium_host carries the configured router IP"
+  else
+    [ -n "$addr" ] || fail "cilium_host has no IPv4 address"
+    ip_in_cidr "$addr" "$(node_cidr)" || fail "cilium_host IP $addr is outside node CIDR $(node_cidr)"
+    log "ok: cilium_host carries an IP inside the node CIDR ($addr)"
+  fi
 }
 
 test_attach_mode_is_tcx() {

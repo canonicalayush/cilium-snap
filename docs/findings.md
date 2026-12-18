@@ -8,6 +8,10 @@ useful starting point, not a substitute for review. Verify a claim
 against the cited source before relying on it, especially anything
 flagged as a gap or recommendation.
 
+The existing findings describe the repository before the ciliumd refactor
+(bash IPAM reservation script, etcd on 2379, `snap/local/`); the
+architecture, configuration and setup docs are current.
+
 Add a new finding under findings/ and list it below. Do not inline
 findings into this file.
 

@@ -1,12 +1,21 @@
 # Cilium Standalone Snap
 
 This repository packages [Cilium](https://github.com/cilium/cilium) as a
-snap designed to run on a single host without a Kubernetes apiserver.
+snap that runs `cilium-agent` on every node of a
+[k8s-snap](https://github.com/canonical/k8s-snap) cluster bootstrapped with
+`network.enabled=false` (or on a single host with no apiserver), with no
+cilium-operator.
 
-Because Cilium requires a key-value store for identity and state
-management when running standalone, this snap depends on the
-separately-installed [etcd snap](https://snapcraft.io/etcd) as that
-kvstore, and bundles the datapath compilation toolchain and host CNI
+Two modes, switched with `snap set cilium-snap mode=...`:
+
+- **standalone** (default): identities live in a separately-installed
+  [etcd snap](https://snapcraft.io/etcd) used as the kvstore, and the
+  `ciliumd` helper replaces the operator's duties (per-node pod CIDRs,
+  pod labels, garbage collection).
+- **kubernetes**: the agent uses CRD identities and CiliumNode IPAM against
+  the cluster apiserver; `cilium-snap.setup-k8s` registers the CRDs and RBAC.
+
+The snap also bundles the datapath compilation toolchain and host CNI
 integration utilities Cilium needs at runtime.
 
 ## Documentation
@@ -35,11 +44,15 @@ for coding agents, starting at the root [AGENTS.md](AGENTS.md).
   snap/snapcraft.yaml with classic confinement.
 - **Upstream component builds**: fetching and compiling pinned versions
   of Cilium and the reference CNI plugins through build-scripts/.
-- **Runtime service orchestration**: a daemon wrapper managing the
-  local agent and its configuration, plus a one-shot command that
-  configures and starts the external etcd snap as its kvstore.
-- **CNI deployment**: a host CNI installation command that copies the
-  CNI plugin binaries and writes the Cilium CNI config to the host.
+- **Runtime service orchestration**: thin wrappers (`cilium/`) managing
+  the agent and `ciliumd`, plus a one-shot command that configures and
+  starts the external etcd snap as the kvstore.
+- **ciliumd** (`ciliumd/`, Go): etcd-backed per-node CIDR carver, pod label
+  sync from the kubelet, garbage collection, static policy validation and
+  the kubernetes-mode CiliumNode loop. Exposed as `cilium-snap.ciliumctl`.
+- **CNI deployment**: a host CNI installation command that installs
+  `cilium-cni`, any missing reference plugins and the Cilium CNI config,
+  without touching plugins k8s-snap already placed.
 
 ## Quick start
 
@@ -51,6 +64,8 @@ sudo cilium-snap.setup-etcd
 sudo cilium-snap.install-cni
 sudo snap services cilium-snap
 ```
+
+Two-node k8s-snap walkthrough: [docs/setup.md](docs/setup.md).
 
 See [docs/setup.md](docs/setup.md) for the full walkthrough and
 [docs/configuration.md](docs/configuration.md) for every tunable,

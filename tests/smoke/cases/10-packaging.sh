@@ -13,8 +13,8 @@ test_snap_installed() {
 }
 
 test_snap_apps_present() {
-  # snapcraft.yaml declares five apps: one daemon and four commands.
-  local expected="cilium-agent cilium-dbg hubble install-cni setup-etcd"
+  # snapcraft.yaml declares two daemons and six commands.
+  local expected="cilium-agent ciliumd cilium-dbg ciliumctl hubble install-cni setup-etcd setup-k8s"
   local app
   for app in $expected; do
     if [ -x "/snap/bin/${SNAP_NAME}.${app}" ] || snap services "${SNAP_NAME}.${app}" >/dev/null 2>&1; then
