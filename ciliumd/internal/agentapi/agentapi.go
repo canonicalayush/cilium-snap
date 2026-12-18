@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -19,9 +20,11 @@ const DefaultSocket = "/var/run/cilium/cilium.sock"
 
 // Endpoint is the part of an agent endpoint that label sync needs.
 type Endpoint struct {
-	ID       int64
-	IPv4     string   // status.networking.addressing[0].ipv4
-	Security []string // status.labels["security-relevant"]
+	ID           int64
+	IPv4         string   // status.networking.addressing[0].ipv4
+	K8sNamespace string   // status.external-identifiers.k8s-namespace
+	K8sPodName   string   // status.external-identifiers.k8s-pod-name
+	Security     []string // status.labels["security-relevant"]
 }
 
 // Client talks to the agent.
@@ -54,6 +57,11 @@ func NewUnix(socket string) Client {
 type wireEndpoint struct {
 	ID     int64 `json:"id"`
 	Status struct {
+		ExternalIdentifiers struct {
+			K8sNamespace string `json:"k8s-namespace"`
+			K8sPodName   string `json:"k8s-pod-name"`
+			PodName      string `json:"pod-name"`
+		} `json:"external-identifiers"`
 		Labels struct {
 			Security []string `json:"security-relevant"`
 		} `json:"labels"`
@@ -66,7 +74,19 @@ type wireEndpoint struct {
 }
 
 func (w wireEndpoint) endpoint() Endpoint {
-	e := Endpoint{ID: w.ID, Security: w.Status.Labels.Security}
+	ns := w.Status.ExternalIdentifiers.K8sNamespace
+	pod := w.Status.ExternalIdentifiers.K8sPodName
+	if (ns == "" || pod == "") && w.Status.ExternalIdentifiers.PodName != "" {
+		if pns, ppod, ok := strings.Cut(w.Status.ExternalIdentifiers.PodName, "/"); ok {
+			ns, pod = pns, ppod
+		}
+	}
+	e := Endpoint{
+		ID:           w.ID,
+		K8sNamespace: ns,
+		K8sPodName:   pod,
+		Security:     w.Status.Labels.Security,
+	}
 	if len(w.Status.Networking.Addressing) > 0 {
 		e.IPv4 = w.Status.Networking.Addressing[0].IPv4
 	}

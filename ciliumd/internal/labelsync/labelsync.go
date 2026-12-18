@@ -30,20 +30,34 @@ const (
 	reservedInit   = "reserved:init"
 )
 
-// Reconcile patches the endpoints whose IPv4 address belongs to one of pods so
-// that their identity labels match the pods' labels. Endpoints that match no
-// pod are left alone.
+// Reconcile patches the endpoints belonging to local pods so that their
+// identity labels match the pods' labels. Endpoints carrying Kubernetes
+// external-identifiers are matched by namespace/name (verified against IP when
+// present); endpoints without external-identifiers fall back to unambiguous
+// IPv4 matching. Endpoints that match no active pod are left alone.
 func Reconcile(ctx context.Context, log *slog.Logger, api agentapi.Client, pods []*corev1.Pod, cluster string) error {
+	byName := map[string]*corev1.Pod{}
 	byIP := map[string]*corev1.Pod{}
+	ambiguousIP := map[string]bool{}
+	recordIP := func(ip string, pod *corev1.Pod) {
+		if ip == "" {
+			return
+		}
+		if prev, exists := byIP[ip]; exists && prev != pod {
+			ambiguousIP[ip] = true
+			return
+		}
+		byIP[ip] = pod
+	}
 	for _, pod := range pods {
-		if pod.Spec.HostNetwork || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		if pod.Spec.HostNetwork || pod.DeletionTimestamp != nil ||
+			pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		if pod.Status.PodIP != "" {
-			byIP[pod.Status.PodIP] = pod
-		}
+		byName[pod.Namespace+"/"+pod.Name] = pod
+		recordIP(pod.Status.PodIP, pod)
 		for _, ip := range pod.Status.PodIPs {
-			byIP[ip.IP] = pod
+			recordIP(ip.IP, pod)
 		}
 	}
 
@@ -53,8 +67,19 @@ func Reconcile(ctx context.Context, log *slog.Logger, api agentapi.Client, pods 
 	}
 	var errs []error
 	for _, ep := range eps {
-		pod, ok := byIP[ep.IPv4]
-		if !ok || ep.IPv4 == "" {
+		if ep.IPv4 == "" {
+			continue
+		}
+		var pod *corev1.Pod
+		if ep.K8sNamespace != "" && ep.K8sPodName != "" {
+			p := byName[ep.K8sNamespace+"/"+ep.K8sPodName]
+			if p != nil && podMatchesIP(p, ep.IPv4) {
+				pod = p
+			}
+		} else if !ambiguousIP[ep.IPv4] {
+			pod = byIP[ep.IPv4]
+		}
+		if pod == nil {
 			continue
 		}
 		if err := syncEndpoint(ctx, log, api, ep, pod, cluster); err != nil {
@@ -62,6 +87,21 @@ func Reconcile(ctx context.Context, log *slog.Logger, api agentapi.Client, pods 
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func podMatchesIP(pod *corev1.Pod, ip string) bool {
+	if pod.Status.PodIP == "" && len(pod.Status.PodIPs) == 0 {
+		return true
+	}
+	if pod.Status.PodIP == ip {
+		return true
+	}
+	for _, pip := range pod.Status.PodIPs {
+		if pip.IP == ip {
+			return true
+		}
+	}
+	return false
 }
 
 func inSync(ep agentapi.Endpoint, desired []string) bool {
@@ -137,8 +177,9 @@ func Run(ctx context.Context, log *slog.Logger, cfg config.Config, api agentapi.
 		return err
 	}
 	factory.Start(ctx.Done())
-	factory.WaitForCacheSync(ctx.Done())
-
+	if !cache.WaitForCacheSync(ctx.Done(), informer.Informer().HasSynced) {
+		return nil
+	}
 	ticker := time.NewTicker(resyncInterval)
 	defer ticker.Stop()
 	for {

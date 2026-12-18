@@ -165,3 +165,62 @@ func TestReconcileReportsPersistentReservedInit(t *testing.T) {
 		t.Fatalf("%d patches, want 2", n)
 	}
 }
+
+func TestReconcileSkipsTerminatingAndIPCollisions(t *testing.T) {
+	now := metav1.Now()
+	terminating := testPod("10.1.0.5", map[string]string{"app": "old"})
+	terminating.Name = "old-pod"
+	terminating.DeletionTimestamp = &now
+
+	replacement := testPod("10.1.0.5", map[string]string{"app": "new"})
+	replacement.Name = "new-pod"
+
+	t.Run("external-identifiers prevent stale IP reuse match", func(t *testing.T) {
+		stale := testPod("10.1.0.5", map[string]string{"app": "privileged"})
+		stale.Name = "stale-pod"
+		api := newFakeAgent(agentapi.Endpoint{
+			ID:           9,
+			IPv4:         "10.1.0.5",
+			K8sNamespace: "default",
+			K8sPodName:   "new-pod",
+			Security:     []string{reservedInit},
+		})
+		// Informer still has stale-pod at 10.1.0.5 and has not seen new-pod yet.
+		if err := Reconcile(context.Background(), discard, api, []*corev1.Pod{stale}, "c1"); err != nil {
+			t.Fatal(err)
+		}
+		if len(api.patches) != 0 {
+			t.Fatalf("stale pod labels applied to new pod endpoint: %v", api.patches)
+		}
+	})
+
+	t.Run("terminating pod is ignored in favor of replacement", func(t *testing.T) {
+		api := newFakeAgent(agentapi.Endpoint{
+			ID:           10,
+			IPv4:         "10.1.0.5",
+			K8sNamespace: "default",
+			K8sPodName:   "new-pod",
+			Security:     []string{reservedInit},
+		})
+		if err := Reconcile(context.Background(), discard, api, []*corev1.Pod{terminating, replacement}, "c1"); err != nil {
+			t.Fatal(err)
+		}
+		if len(api.patches[10]) != 2 || !slices.Equal(api.patches[10][0], appLabels("new")) {
+			t.Fatalf("patches = %v, want new pod labels", api.patches[10])
+		}
+	})
+
+	t.Run("ambiguous IP without external-identifiers is skipped", func(t *testing.T) {
+		podA := testPod("10.1.0.8", map[string]string{"app": "a"})
+		podA.Name = "a"
+		podB := testPod("10.1.0.8", map[string]string{"app": "b"})
+		podB.Name = "b"
+		api := newFakeAgent(agentapi.Endpoint{ID: 11, IPv4: "10.1.0.8", Security: []string{reservedInit}})
+		if err := Reconcile(context.Background(), discard, api, []*corev1.Pod{podA, podB}, "c1"); err != nil {
+			t.Fatal(err)
+		}
+		if len(api.patches) != 0 {
+			t.Fatalf("ambiguous IP was patched: %v", api.patches)
+		}
+	})
+}

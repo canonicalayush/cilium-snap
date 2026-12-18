@@ -23,7 +23,7 @@ func serve(t *testing.T, h http.Handler) Client {
 	return NewUnix(sock)
 }
 
-const endpointJSON = `{"id":42,"spec":{},"status":{"labels":{"security-relevant":["k8s:app=foo","reserved:init"]},"networking":{"addressing":[{"ipv4":"10.1.0.5"}]}}}`
+const endpointJSON = `{"id":42,"spec":{},"status":{"external-identifiers":{"k8s-namespace":"default","k8s-pod-name":"foo-pod"},"labels":{"security-relevant":["k8s:app=foo","reserved:init"]},"networking":{"addressing":[{"ipv4":"10.1.0.5"}]}}}`
 
 func TestEndpoints(t *testing.T) {
 	c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -40,7 +40,7 @@ func TestEndpoints(t *testing.T) {
 	if err != nil || len(eps) != 2 {
 		t.Fatalf("Endpoints = %v, %v", eps, err)
 	}
-	if eps[0].ID != 42 || eps[0].IPv4 != "10.1.0.5" || !slices.Equal(eps[0].Security, []string{"k8s:app=foo", "reserved:init"}) {
+	if eps[0].ID != 42 || eps[0].IPv4 != "10.1.0.5" || eps[0].K8sNamespace != "default" || eps[0].K8sPodName != "foo-pod" || !slices.Equal(eps[0].Security, []string{"k8s:app=foo", "reserved:init"}) {
 		t.Errorf("endpoint 0 = %+v", eps[0])
 	}
 	if eps[1].IPv4 != "" {
@@ -55,10 +55,13 @@ func TestEndpoints(t *testing.T) {
 }
 
 func TestPatchLabels(t *testing.T) {
-	var method, path, body string
+	type captured struct {
+		method, path, body string
+	}
+	got := make(chan captured, 1)
 	c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
-		method, path, body = r.Method, r.URL.Path, string(b)
+		got <- captured{method: r.Method, path: r.URL.Path, body: string(b)}
 		if r.Header.Get("Content-Type") != "application/json" {
 			http.Error(w, "bad content type", http.StatusBadRequest)
 		}
@@ -66,7 +69,8 @@ func TestPatchLabels(t *testing.T) {
 	if err := c.PatchLabels(context.Background(), 42, []string{"k8s:app=foo"}); err != nil {
 		t.Fatal(err)
 	}
-	if method != http.MethodPatch || path != "/v1/endpoint/42/labels" || body != `{"user":["k8s:app=foo"]}` {
-		t.Errorf("request = %s %s %s", method, path, body)
+	req := <-got
+	if req.method != http.MethodPatch || req.path != "/v1/endpoint/42/labels" || req.body != `{"user":["k8s:app=foo"]}` {
+		t.Errorf("request = %s %s %s", req.method, req.path, req.body)
 	}
 }
