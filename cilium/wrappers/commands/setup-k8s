@@ -1,7 +1,7 @@
 #!/bin/bash -eu
 # One-shot, run once on a control plane: registers the Cilium CRDs (the job the
-# cilium-operator does in a Helm install) and grants every node's kubelet
-# identity (group system:nodes) the access the agent and ciliumd need.
+# cilium-operator does in a Helm install), provisions the dedicated cilium-snap
+# ServiceAccount/RBAC, and renders $SNAP_COMMON/k8s.kubeconfig.
 #
 #   sudo cilium-snap.setup-k8s
 #   sudo cilium-snap.setup-k8s --rbac-only
@@ -12,12 +12,14 @@
 cilium::common::setup_env
 
 KUBECONFIG_PATH=/etc/kubernetes/admin.conf
+SERVER_OVERRIDE=""
 RBAC_ONLY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --kubeconfig) KUBECONFIG_PATH="${2:?--kubeconfig needs a path}"; shift 2 ;;
+    --server) SERVER_OVERRIDE="${2:?--server needs a URL}"; shift 2 ;;
     --rbac-only) RBAC_ONLY=1; shift ;;
-    *) echo "usage: setup-k8s [--kubeconfig <path>] [--rbac-only]" >&2; exit 1 ;;
+    *) echo "usage: setup-k8s [--kubeconfig <path>] [--server <url>] [--rbac-only]" >&2; exit 1 ;;
   esac
 done
 
@@ -33,3 +35,69 @@ if [ "$RBAC_ONLY" -ne 1 ]; then
 fi
 
 cilium::k8s::kubectl "$KUBECONFIG_PATH" apply -f "$MANIFESTS/rbac.yaml"
+
+token=""
+for _ in $(seq 1 30); do
+  token="$(cilium::k8s::kubectl "$KUBECONFIG_PATH" -n kube-system get secret cilium-snap-token \
+    -o jsonpath='{.data.token}' 2>/dev/null || true)"
+  [ -z "$token" ] || break
+  sleep 1
+done
+if [ -z "$token" ]; then
+  echo "timed out waiting for kube-system/cilium-snap-token" >&2
+  exit 1
+fi
+token="$(printf '%s' "$token" | base64 -d)"
+
+server="${SERVER_OVERRIDE:-$(cilium::k8s::kubectl "$KUBECONFIG_PATH" config view --raw --minify \
+  -o jsonpath='{.clusters[0].cluster.server}')}"
+ca="$(cilium::k8s::kubectl "$KUBECONFIG_PATH" config view --raw --minify \
+  -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')"
+if [ -z "$ca" ]; then
+  ca_file="$(cilium::k8s::kubectl "$KUBECONFIG_PATH" config view --raw --minify \
+    -o jsonpath='{.clusters[0].cluster.certificate-authority}')"
+  [ -z "$ca_file" ] || ca="$(base64 -w0 < "$ca_file")"
+fi
+if [ -z "$server" ] || [ -z "$ca" ]; then
+  echo "failed to read cluster server/CA from $KUBECONFIG_PATH" >&2
+  exit 1
+fi
+if [[ "$server" != https://* ]]; then
+  echo "refusing non-HTTPS cluster server URL '$server'" >&2
+  exit 1
+fi
+server_hostport="$(cilium::util::url_hostport "$server" 2>/dev/null || true)"
+server_host="${server_hostport%:*}"
+if cilium::util::is_loopback_host "$server_host" || [ "$server_host" = "[::1]" ]; then
+  echo "warning: kubeconfig server '$server' is loopback and will not work on other nodes; pass --server https://<control-plane-ip>:<port> for multi-node clusters" >&2
+fi
+
+OUT_KUBECONFIG="$SNAP_COMMON/k8s.kubeconfig"
+mkdir -p "$SNAP_COMMON"
+tmp="$(mktemp "$SNAP_COMMON/.k8s.kubeconfig.XXXXXX")"
+trap 'rm -f "$tmp"' EXIT
+chmod 0600 "$tmp"
+cat > "$tmp" <<KUBE
+apiVersion: v1
+kind: Config
+clusters:
+- name: cluster
+  cluster:
+    server: ${server}
+    certificate-authority-data: ${ca}
+contexts:
+- name: cilium-snap
+  context:
+    cluster: cluster
+    user: cilium-snap
+current-context: cilium-snap
+users:
+- name: cilium-snap
+  user:
+    token: ${token}
+KUBE
+mv -f "$tmp" "$OUT_KUBECONFIG"
+trap - EXIT
+echo "wrote cilium-snap ServiceAccount kubeconfig -> $OUT_KUBECONFIG"
+echo "copy $OUT_KUBECONFIG (0600, root-owned) to every node and run:"
+echo "  sudo snap set cilium-snap mode=kubernetes"

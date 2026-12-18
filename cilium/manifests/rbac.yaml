@@ -1,6 +1,22 @@
-# RBAC for running cilium-agent (and ciliumd) with each node's kubelet
-# credentials (group system:nodes), applied by cilium-snap.setup-k8s. There is
-# no cilium-operator, so every node also writes its own CiliumNode.
+# RBAC for running cilium-agent and ciliumd in Kubernetes mode using a
+# dedicated ServiceAccount (kube-system/cilium-snap), applied by
+# cilium-snap.setup-k8s. There is no cilium-operator, so ciliumd also manages
+# CiliumNode podCIDRs.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cilium-snap
+  namespace: kube-system
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cilium-snap-token
+  namespace: kube-system
+  annotations:
+    kubernetes.io/service-account.name: cilium-snap
+type: kubernetes.io/service-account-token
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -37,13 +53,13 @@ rules:
     verbs: [get, update, patch]
   - apiGroups: [cilium.io]
     resources: [ciliumidentities]
-    verbs: [get, list, watch, create, update, delete]
+    verbs: [get, list, watch, create, update]
   - apiGroups: [cilium.io]
     resources: [ciliumendpoints]
-    verbs: [get, list, watch, create, delete, patch]
+    verbs: [get, list, watch, create, update, delete, patch]
   - apiGroups: [cilium.io]
     resources: [ciliumendpoints/status]
-    verbs: [patch]
+    verbs: [update, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -54,6 +70,6 @@ roleRef:
   kind: ClusterRole
   name: cilium-snap
 subjects:
-  - apiGroup: rbac.authorization.k8s.io
-    kind: Group
-    name: system:nodes
+  - kind: ServiceAccount
+    name: cilium-snap
+    namespace: kube-system
