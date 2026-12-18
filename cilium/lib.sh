@@ -154,15 +154,25 @@ CONF
   echo "installed CNI config  -> $conf_dir/05-cilium.conflist"
 }
 
-# Re-copies cilium-cni when it is missing or differs (k8s-snap wipes /opt/cni/bin).
+# Re-copies cilium-cni when missing or different and restores any missing
+# bundled reference plugins (k8s-snap removal wipes /opt/cni/bin).
 # Example: 'cilium::cni::ensure_binary'
 cilium::cni::ensure_binary() {
-  local bin_dir="${CNI_BIN_DIR:-/opt/cni/bin}"
-  if ! cmp -s "$SNAP/opt/cni/bin/cilium-cni" "$bin_dir/cilium-cni"; then
-    mkdir -p "$bin_dir"
-    install -m 0755 "$SNAP/opt/cni/bin/cilium-cni" "$bin_dir/cilium-cni"
-    cilium::cni::track_file "$bin_dir/cilium-cni"
-  fi
+  local bin_dir="${CNI_BIN_DIR:-/opt/cni/bin}" bin name
+  mkdir -p "$bin_dir"
+  for bin in "$SNAP"/opt/cni/bin/*; do
+    [ -f "$bin" ] || continue
+    name="$(basename "$bin")"
+    if [ "$name" = cilium-cni ]; then
+      if ! cmp -s "$bin" "$bin_dir/$name"; then
+        install -m 0755 "$bin" "$bin_dir/$name"
+        cilium::cni::track_file "$bin_dir/$name"
+      fi
+    elif [ ! -e "$bin_dir/$name" ]; then
+      install -m 0755 "$bin" "$bin_dir/$name"
+      cilium::cni::track_file "$bin_dir/$name"
+    fi
+  done
 }
 
 # Deletes exactly the CNI files install-cni recorded in $SNAP_COMMON/installed-cni.

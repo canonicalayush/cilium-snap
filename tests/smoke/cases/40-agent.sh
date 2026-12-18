@@ -83,24 +83,26 @@ test_ipam_local_interface_rejected() {
 }
 
 test_ipam_disjoint_claim_accepted() {
-  # A genuinely free range must still be claimable -- the check rejects
+  # A genuinely free in-pool range must still be claimable -- the check rejects
   # collisions, not every second claimant.
   other_node="cilium-smoke-other-node-disjoint-$$"
   trap '"$CILIUMCTL" ipam release --node "$other_node" >/dev/null 2>&1 || true' EXIT
 
-  local out
-  if out="$("$CILIUMCTL" ipam claim --node "$other_node" --range "172.31.0.0/16" 2>&1)"; then
+  local pool range out
+  pool="$(cluster_pod_cidr)"
+  range="${pool%.*.*}.250.0/24"
+  if out="$("$CILIUMCTL" ipam claim --node "$other_node" --range "$range" 2>&1)"; then
     :
   else
     case "$out" in
-      *"overlaps"*) skip "fixed disjoint-claim range 172.31.0.0/16 overlaps an existing reservation" ;;
+      *"overlaps"*) skip "disjoint-claim range $range overlaps an existing reservation" ;;
       *) fail "ciliumctl rejected a disjoint range: $out" ;;
     esac
   fi
 
   local claimed
   claimed="$("$ETCDCTL" get "cilium-snap/ipam/claims/${other_node}" --print-value-only)"
-  assert_eq "172.31.0.0/16" "$claimed" "the disjoint claim was written to etcd"
+  assert_eq "$range" "$claimed" "the disjoint claim was written to etcd"
 }
 
 test_ipam_carves_distinct_blocks() {
